@@ -1,0 +1,202 @@
+{
+  "episode_name": "hanging_mug_ep03_seed100004_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100004,
+  "model": "deepseek-flash",
+  "t_stall": 320,
+  "t_now": 480,
+  "trigger_reason": "progress_stall(window_gain=0.002, win_delta=-0.003, curr=0.941)",
+  "queries_used": 7,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        200,
+        320
+      ],
+      "steps": [
+        200,
+        224,
+        248,
+        272,
+        296,
+        320
+      ]
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        190,
+        320
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        296,
+        360
+      ],
+      "steps": [
+        296,
+        309,
+        322,
+        334,
+        347,
+        360
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        400,
+        480
+      ],
+      "steps": [
+        400,
+        416,
+        432,
+        448,
+        464,
+        480
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        296,
+        312
+      ],
+      "steps": [
+        296,
+        299,
+        302,
+        306,
+        309,
+        312
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_actions",
+      "range": [
+        400,
+        479
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_actions",
+      "range": [
+        296,
+        312
+      ],
+      "stride": 1
+    }
+  ],
+  "inspected_steps_count": 25,
+  "causal_path": {
+    "t_cause": 302,
+    "failure_event_window": [
+      302,
+      312
+    ],
+    "failure_mechanism": "premature_gripper_release",
+    "evidence_summary": "At step=296-302 the right arm holds the inverted mug (handle up) beside the rack, with R_grip still closed (0.002-0.003 through step=301). At step=302 R_grip commands open (0.003 -> 1.000) while the mug's handle is not engaged with the rack bar. Frames step=306-312 show the mug detaching and falling to the table, landing upright near the top-center border, and from step=320 to 480 it stays there while the open right gripper hovers near the rack (progress drops 0.964 -> 0.941).",
+    "counterfactual_think": "At t_cause=302 the mug is inverted and held by the gripper with its handle up but not hooked over the rack bar, so opening the gripper leaves it unsupported. Continuing unchanged, the mug falls to the table (observed at step=306-312) and the hanging task fails. Preventive correction at step=302: keep R_grip closed and translate/rotate the mug so the handle hooks over the rack bar before releasing."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "recoverable",
+    "t_recovery": 480,
+    "recovery_rationale": "At step=480 the mug sits upright and stable on the table near the top-center of the frame with its handle visible to the right, fully inside the workspace and clear of obstacles, while the rack stands at the top right and the right gripper is open nearby.",
+    "recovery_think": "The mug is upright, stable and unobstructed, so an in-place recovery is feasible: re-grasp the mug with the right arm, lift and invert it, align the handle over the rack bar, and only then open the gripper to hang it."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 480,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 52,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.88,
+          "curr_val": 0.0
+        },
+        {
+          "step": 116,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.005,
+          "curr_val": 0.899
+        }
+      ],
+      "right": [
+        {
+          "step": 199,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.899,
+          "curr_val": 0.419
+        },
+        {
+          "step": 302,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.003,
+          "curr_val": 1.0
+        },
+        {
+          "step": 415,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.508,
+          "curr_val": 0.08
+        },
+        {
+          "step": 417,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.496,
+          "curr_val": 1.0
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.1372,
+          0.374,
+          0.8143
+        ],
+        "delta_xyz_norm": 0.5203,
+        "up_z_at_t_now": -0.8748
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2614,
+          0.1543,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 56023,
+    "completion": 17455,
+    "total": 73478
+  },
+  "total_latency_sec": 138.86,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

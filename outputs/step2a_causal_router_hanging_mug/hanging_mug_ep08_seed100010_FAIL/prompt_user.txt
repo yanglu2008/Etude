@@ -1,0 +1,47 @@
+## Failed Episode Context
+- Task: `hanging_mug` (seed=100010, episode FAILED at step=900)
+- Task instruction: "Use the left arm to lift the cylindrical coffee mug with handle, rotate it, put it down, then hook onto the dark gray rack."
+- Standard dual-arm execution pattern for `hanging_mug`: (1) Left arm picks up the mug, rotates/places it near table center; (2) Right arm grasps the upright mug cleanly and hangs its handle onto the wooden/metal rack hook on the right.
+- ProgressHead online stall monitor triggered at **`t_now=384`** with causal stall-onset anchor **`t_stall=288`**.
+- Trigger reason: `progress_regression(peak=0.890, curr=0.732, drop=0.158)`
+
+## ProgressHead Curve (per 32-step chunk)
+  step=  0: p=0.001, window_delta=+0.000
+  step= 32: p=0.247, window_delta=+0.177
+  step= 64: p=0.257, window_delta=+0.214
+  step= 96: p=0.339, window_delta=+0.290
+  step=128: p=0.440, window_delta=+0.364
+  step=160: p=0.518, window_delta=+0.291
+  step=192: p=0.584, window_delta=+0.325
+  step=224: p=0.683, window_delta=+0.342
+  step=256: p=0.790, window_delta=+0.297
+  step=288: p=0.890, window_delta=+0.292 <-- [t_stall]
+  step=320: p=0.757, window_delta=+0.119
+  step=352: p=0.724, window_delta=+0.024
+  step=384: p=0.732, window_delta=+0.019 <-- [t_now: ProgressHead ALARM]
+  step=416: p=0.668, window_delta=-0.161
+  step=448: p=0.488, window_delta=-0.122
+  step=480: p=0.581, window_delta=-0.063
+  step=512: p=0.606, window_delta=-0.098
+  step=544: p=0.628, window_delta=-0.013
+  step=576: p=0.654, window_delta=+0.070
+  step=608: p=0.522, window_delta=-0.004
+  step=640: p=0.626, window_delta=+0.033
+  step=672: p=0.739, window_delta=+0.007
+  step=704: p=0.511, window_delta=-0.019
+  step=736: p=0.793, window_delta=+0.058
+  step=768: p=0.612, window_delta=-0.041
+  step=800: p=0.701, window_delta=-0.031
+  step=832: p=0.565, window_delta=+0.013
+  step=864: p=0.702, window_delta=-0.043
+  step=896: p=0.541, window_delta=+0.005
+
+## Provided Watermarked Images (14 chronological frames)
+Frames attached in exact chronological order:
+[step=0, step=43, step=85, step=128, step=168, step=208, step=248, step=288 [t_stall], step=312, step=336, step=360, step=384 [t_now], step=642, step=900 [end]]
+
+## Core Causal Routing Question
+The robot detected task stall/regression at `t_now=384` (with ProgressHead onset `t_stall=288`). Carefully inspect the frames BEFORE `t_now`, AT `t_now`, and the failure outcome AFTER `t_now`:
+1. At `t_now=384`, is the current situation still cleanly recoverable IN-PLACE (`is_reversible: true`, `t_target = 384`), OR did an irreversible causal deviation / point-of-no-return ALREADY happen BEFORE `t_now` (`is_reversible: false`, requiring rollback to the pre-disaster critical frame `t_cause < 384` just BEFORE the fatal slip/drop/knock-over/bad-contact started)?
+2. Remember: if the mug was already dropped, knocked onto its side, wedged against the rack base, or flung before `t_now`, trace back through the earlier watermarked frames (including frames BEFORE `t_stall=288` if needed!) to pick the exact `step` just BEFORE things went wrong.
+3. Return ONLY the strict JSON object specified in the system prompt, choosing `t_target` from the exact watermarked `step` values above.

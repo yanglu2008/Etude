@@ -1,0 +1,55 @@
+{
+  "episode_name": "hanging_mug_ep01_seed100001_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100001,
+  "model": "glm-5.3-flash",
+  "t_stall": 320,
+  "t_now": 384,
+  "total_steps": 900,
+  "sampled_steps": [
+    0,
+    53,
+    107,
+    160,
+    200,
+    240,
+    280,
+    320,
+    336,
+    352,
+    368,
+    384,
+    642,
+    900
+  ],
+  "is_reversible": false,
+  "failure_type": "slip_during_hanging",
+  "t_target": 280,
+  "reasoning_summary": "Chronology: the left arm grasps the mug (step=53-107), sets it upright on the table (step=160), and the right arm cleanly re-grasps it (step=200-240) and carries it toward the rack at step=280 with the mug still securely held. Between step=280 and step=320 the mug slips out of the gripper during the hanging motion: at step=320 [t_stall] the gripper is already empty at the rack and the mug lies detached on the table (dark blob at top-left), confirmed at step=336-384 where the mug sits upright on the table far from the rack while the gripper hovers empty. At t_now=384 the mug is no longer in the gripper and the hanging contact was already lost, so the state is irreversible in-place; recovery would demand a full re-grasp/re-hang rather than preventing the slip. t_target=280 is the last watermarked frame where the mug is still stably controlled in the gripper, making it the exact point where a preventive grip/alignment correction averts the drop.",
+  "counterfactual_think": "[Mug securely held in right gripper approaching the rack hook at step=280, with grip margin visibly thin as the arm begins the hanging swing] -> [If unaddressed, the mug slips out of the gripper during the hanging motion between step=280 and step=320, falling back onto the table and leaving the gripper empty at the rack, making the task fail without a full re-grasp] -> [At step=280, tighten/verify the gripper closure on the mug and slow the approach, aligning the handle with the rack hook before committing to the hanging swing to prevent the slip]",
+  "usage": {
+    "completion_tokens": 3373,
+    "prompt_tokens": 3580,
+    "total_tokens": 6953,
+    "completion_tokens_details": {
+      "accepted_prediction_tokens": 0,
+      "audio_tokens": 0,
+      "reasoning_tokens": 2966,
+      "rejected_prediction_tokens": 0
+    },
+    "prompt_tokens_details": {
+      "audio_tokens": 0,
+      "cached_tokens": 0
+    },
+    "cost": 0.027811999999999996
+  },
+  "latency_sec": 33.797,
+  "_validation": {
+    "parse_status": "ok",
+    "finish_reason": "stop",
+    "req_keys_ok": true,
+    "t_target_in_sampled_frames": true,
+    "causal_constraint_ok": true,
+    "all_valid": true
+  }
+}

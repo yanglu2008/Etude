@@ -1,0 +1,231 @@
+{
+  "episode_name": "hanging_mug_ep06_seed100008_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100008,
+  "model": "deepseek-flash",
+  "t_stall": 320,
+  "t_now": 448,
+  "trigger_reason": "progress_stall(window_gain=-0.045, win_delta=-0.046, curr=0.946)",
+  "queries_used": 9,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        200,
+        300
+      ],
+      "steps": [
+        200,
+        220,
+        240,
+        260,
+        280,
+        300
+      ]
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        200,
+        300
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        448
+      ],
+      "steps": [
+        300,
+        330,
+        359,
+        389,
+        418,
+        448
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_actions",
+      "range": [
+        300,
+        447
+      ],
+      "stride": 6
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        278,
+        300
+      ],
+      "steps": [
+        278,
+        282,
+        287,
+        291,
+        296,
+        300
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_actions",
+      "range": [
+        278,
+        300
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        375,
+        400
+      ],
+      "steps": [
+        375,
+        380,
+        385,
+        390,
+        395,
+        400
+      ]
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_actions",
+      "range": [
+        375,
+        400
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_frames",
+      "range": [
+        430,
+        448
+      ],
+      "steps": [
+        430,
+        436,
+        442,
+        448
+      ]
+    }
+  ],
+  "inspected_steps_count": 32,
+  "causal_path": {
+    "t_cause": 289,
+    "failure_event_window": [
+      289,
+      300
+    ],
+    "failure_mechanism": "premature_gripper_release",
+    "evidence_summary": "At step=200 the right gripper closed on the mug (R_grip 0.83->0.20, R_CLOSE) and steps 220-288 lifted/rotated it (R_arm_dL2 up to 0.107 at step=230 and 0.109 at step=260); frames at step=287 and step=291 show the mug held tilted in mid-air beside the rack with its handle up and NOT threaded onto the rack prong. At step=289-291 R_grip went 0.011->0.356->0.966 (R_OPEN at step=291) while the mug was still airborne, so it was released unengaged and fell; by step=296 the mug is on the table and by step=300 it lies on its side near the far table border. A later retry (R_grip 0.075 at step=381, R_OPEN 0.983 at step=398) left the mug unmoved, confirming the hang was never achieved.",
+    "counterfactual_think": "At t_cause=289 the mug is still firmly held (R_grip=0.011, closed) in mid-air next to the rack, tilted with the handle up but not yet hooked on the prong. If the gripper is opened unchanged, the mug drops onto the table and tips over, and the subsequent re-grasp attempt fails. The preventive correction at step=289 is to keep the right gripper closed and continue the arm motion to thread the mug handle over the rack prong (or lower it back onto the table) before any release command."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "uncertain",
+    "t_recovery": 448,
+    "recovery_rationale": "At step=448 the beige mug is still on the table surface but lies on its side at the far table border (top-center of the frame), with the right gripper open and parked at the right side near the rack; the mug is tipped and close to the table edge, so a fresh grasp-and-hang requires planner verification.",
+    "recovery_think": "The mug is reachable but tipped on its side near the far border, so in-place recovery would first require re-approaching from the right arm, re-grasping the mug body/handle from its current lying pose, righting it, and then threading the handle onto the rack prong with the gripper kept closed until engagement is confirmed."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 448,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.984,
+          "curr_val": 0.0
+        },
+        {
+          "step": 111,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 0.993
+        }
+      ],
+      "right": [
+        {
+          "step": 200,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.834,
+          "curr_val": 0.2
+        },
+        {
+          "step": 291,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.356,
+          "curr_val": 0.966
+        },
+        {
+          "step": 381,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.993,
+          "curr_val": 0.075
+        },
+        {
+          "step": 398,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.02,
+          "curr_val": 0.983
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.08,
+          0.2498,
+          0.7714
+        ],
+        "delta_xyz_norm": 0.3341,
+        "up_z_at_t_now": -0.0005
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2656,
+          0.1483,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 58705,
+    "completion": 9240,
+    "total": 67945
+  },
+  "total_latency_sec": 312.557,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "causal_description_present": true,
+    "all_valid": true
+  }
+}

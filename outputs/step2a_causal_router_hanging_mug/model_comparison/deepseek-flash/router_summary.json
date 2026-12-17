@@ -1,0 +1,175 @@
+{
+  "model": "deepseek-flash",
+  "max_tokens": 10240,
+  "num_routed": 3,
+  "num_valid": 3,
+  "num_reversible": 0,
+  "num_irreversible": 3,
+  "episodes": [
+    {
+      "episode_name": "hanging_mug_ep00_seed100000_FAIL",
+      "task_name": "hanging_mug",
+      "seed": 100000,
+      "model": "deepseek-flash",
+      "t_stall": 288,
+      "t_now": 384,
+      "total_steps": 900,
+      "sampled_steps": [
+        0,
+        43,
+        85,
+        128,
+        168,
+        208,
+        248,
+        288,
+        312,
+        336,
+        360,
+        384,
+        642,
+        900
+      ],
+      "is_reversible": false,
+      "failure_type": "slip_during_hanging",
+      "t_target": 312,
+      "reasoning_summary": "At step=288 [t_stall] and step=312, the gripper holds the mug near the rack hook but stalls on hook alignment; between step=312 and step=336, the mug slips out of the gripper and falls onto the table, landing tipped on its side. By step=384 [t_now], the mug is lying sideways on the table and the gripper is attempting to grasp the fallen mug, which is an irreversible point-of-no-return state compared to preventing the drop. Therefore, step=312 is the exact pre-disaster critical frame just before the fatal slip begins, while the mug is still stably held near the rack.",
+      "counterfactual_think": "[At step=312, the mug is still held in the gripper near the rack hook but misaligned/stalled during hanging] -> [If unaddressed, the mug slips from the gripper and falls onto the table on its side by step=336, making hanging impossible] -> [At step=312, pause and re-align the gripper/handle orientation with the rack hook before releasing or advancing, securing the grasp to prevent the drop]",
+      "usage": {
+        "completion_tokens": 974,
+        "prompt_tokens": 4770,
+        "total_tokens": 5744,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 696,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 0
+        },
+        "cost": 0.011488
+      },
+      "latency_sec": 11.137,
+      "_validation": {
+        "parse_status": "ok",
+        "finish_reason": "stop",
+        "req_keys_ok": true,
+        "t_target_in_sampled_frames": true,
+        "causal_constraint_ok": true,
+        "all_valid": true
+      }
+    },
+    {
+      "episode_name": "hanging_mug_ep01_seed100001_FAIL",
+      "task_name": "hanging_mug",
+      "seed": 100001,
+      "model": "deepseek-flash",
+      "t_stall": 320,
+      "t_now": 384,
+      "total_steps": 900,
+      "sampled_steps": [
+        0,
+        53,
+        107,
+        160,
+        200,
+        240,
+        280,
+        320,
+        336,
+        352,
+        368,
+        384,
+        642,
+        900
+      ],
+      "is_reversible": false,
+      "failure_type": "slip_during_hanging",
+      "t_target": 280,
+      "reasoning_summary": "At step=240 and step=280, the right arm holds the mug tilted near the rack while attempting to align and hang it, but the grasp is unstable. Between step=280 and step=320 [t_stall], the mug slips out of the gripper and drops/flies back onto the table at upper center-left, leaving the right gripper empty at the rack by step=320 and causing ProgressHead to regress from p=0.958 at step=320 to p=0.500 at step=384 [t_now]. Because the fatal slip/drop during hanging already occurred before t_now, the state at step=384 is irreversible and requires rollback to step=280, the last frame where the mug is still held near the rack just before the slip begins.",
+      "counterfactual_think": "[At step=280, the mug is held tilted near the rack rod with an unstable/loose gripper contact on the mug body/handle] -> [If unaddressed, the mug slips out of the gripper during hanging alignment and drops back onto the table far from the rack, causing task regression and failure] -> [Re-secure and center the gripper grasp on the mug body/handle and properly orient the handle toward the rack hook before advancing/releasing at step=280]",
+      "usage": {
+        "completion_tokens": 2264,
+        "prompt_tokens": 4780,
+        "total_tokens": 7044,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 1952,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 896
+        },
+        "cost": 0.012475199999999999
+      },
+      "latency_sec": 34.171,
+      "_validation": {
+        "parse_status": "ok",
+        "finish_reason": "stop",
+        "req_keys_ok": true,
+        "t_target_in_sampled_frames": true,
+        "causal_constraint_ok": true,
+        "all_valid": true
+      }
+    },
+    {
+      "episode_name": "hanging_mug_ep05_seed100006_FAIL",
+      "task_name": "hanging_mug",
+      "seed": 100006,
+      "model": "deepseek-flash",
+      "t_stall": 448,
+      "t_now": 672,
+      "total_steps": 900,
+      "sampled_steps": [
+        0,
+        96,
+        192,
+        288,
+        328,
+        368,
+        408,
+        448,
+        504,
+        560,
+        616,
+        672,
+        786,
+        900
+      ],
+      "is_reversible": false,
+      "failure_type": "knocked_over_at_rack_base",
+      "t_target": 288,
+      "reasoning_summary": "At step=288 the arm still holds the mug in its gripper near the rack pole, but by step=328 the mug has been released/knocked and is lying tipped on its side against the rack base, where it remains through step=448 [t_stall], step=672 [t_now], and step=900 [end] while the open gripper hovers uselessly nearby. Because the mug is already toppled and wedged at the rack base at t_now, in-place recovery is impossible without first re-grasping and re-orienting a fallen object in a cluttered contact zone. The exact pre-disaster frame is step=288, the last moment the mug is still securely controlled in the gripper before the fatal release/knock-over between step=288 and step=328, so a preventive correction there (reorient upright and place at table center for the right arm) can avert the failure.",
+      "counterfactual_think": "[At step=288 the mug is still grasped but tilted near the rack pole, about to be released/knocked] -> [If unaddressed, the mug drops and tips onto its side against the rack base by step=328, becoming unhangable and causing permanent stall through step=900] -> [At step=288, keep firm grasp, lift clear of the rack, rotate the mug upright, and set it down stably at table center so the right arm can cleanly grasp and hook the handle]",
+      "usage": {
+        "completion_tokens": 1245,
+        "prompt_tokens": 4775,
+        "total_tokens": 6020,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 898,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 896
+        },
+        "cost": 0.010427199999999998
+      },
+      "latency_sec": 21.837,
+      "_validation": {
+        "parse_status": "ok",
+        "finish_reason": "stop",
+        "req_keys_ok": true,
+        "t_target_in_sampled_frames": true,
+        "causal_constraint_ok": true,
+        "all_valid": true
+      }
+    }
+  ]
+}

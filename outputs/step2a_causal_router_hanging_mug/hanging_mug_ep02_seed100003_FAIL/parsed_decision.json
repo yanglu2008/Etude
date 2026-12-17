@@ -1,0 +1,55 @@
+{
+  "episode_name": "hanging_mug_ep02_seed100003_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100003,
+  "model": "qwen-flash",
+  "t_stall": 448,
+  "t_now": 512,
+  "total_steps": 900,
+  "sampled_steps": [
+    0,
+    96,
+    192,
+    288,
+    328,
+    368,
+    408,
+    448,
+    464,
+    480,
+    496,
+    512,
+    706,
+    900
+  ],
+  "is_reversible": false,
+  "failure_type": "knocked_over_at_rack",
+  "t_target": 288,
+  "reasoning_summary": "Chronology: at step=0 the mug sits upright on the table; at step=96-192 the left arm grasps and lifts it; at step=288 the mug is still stably held in the gripper in mid-air, tilted, approaching the rack; between step=288 and step=328-368 the mug is lowered/rolled onto its side at the rack base, missing the hook entirely. From step=368 through step=900 the gripper merely presses the sideways mug against the rack base, ProgressHead plateaus (stall at step=448, alarm at step=512), and the episode ends with the mug never hung. At t_now=512 the mug is tipped on its side wedged at the rack base, not a clean hang-ready grasp, so in-place recovery would require undoing the failed hang placement; the point of no return is the fatal lowering/tip between step=288 and step=328. Therefore t_target=288, the last frame where the mug is still intact and stably controlled in the gripper before the disaster, allowing a preventive takeover to re-orient and hang it.",
+  "counterfactual_think": "[Visual contact/pose anomaly at t_cause=288: mug tilted in gripper, approaching rack at wrong height/orientation, about to be set down on its side at the rack base] -> [Counterfactual physical consequence if unaddressed: mug rolls onto its side against the rack base, handle never engages the hook, gripper stalls pushing the tipped mug from step=368 to step=900] -> [Preventive corrective action at t_cause=288: take over in-place, re-grasp the mug upright, align the handle with the hook axis, and lift to hang it cleanly on the rack hook]",
+  "usage": {
+    "completion_tokens": 7343,
+    "prompt_tokens": 3386,
+    "total_tokens": 10729,
+    "completion_tokens_details": {
+      "accepted_prediction_tokens": 0,
+      "audio_tokens": 0,
+      "reasoning_tokens": 6891,
+      "rejected_prediction_tokens": 0
+    },
+    "prompt_tokens_details": {
+      "audio_tokens": 0,
+      "cached_tokens": 0
+    },
+    "cost": 0.010728999999999999
+  },
+  "latency_sec": 144.547,
+  "_validation": {
+    "parse_status": "ok",
+    "finish_reason": "stop",
+    "req_keys_ok": true,
+    "t_target_in_sampled_frames": true,
+    "causal_constraint_ok": true,
+    "all_valid": true
+  }
+}

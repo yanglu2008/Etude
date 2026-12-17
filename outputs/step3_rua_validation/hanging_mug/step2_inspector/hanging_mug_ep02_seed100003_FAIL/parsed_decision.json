@@ -1,0 +1,285 @@
+{
+  "episode_name": "hanging_mug_ep02_seed100003_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100003,
+  "model": "deepseek-flash",
+  "t_stall": 448,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=0.005, win_delta=0.005, curr=0.912)",
+  "queries_used": 9,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        400,
+        512
+      ],
+      "steps": [
+        400,
+        422,
+        445,
+        467,
+        490,
+        512
+      ]
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        400,
+        511
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        400
+      ],
+      "steps": [
+        300,
+        320,
+        340,
+        360,
+        380,
+        400
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_actions",
+      "range": [
+        300,
+        400
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        310,
+        345
+      ],
+      "steps": [
+        310,
+        317,
+        324,
+        331,
+        338,
+        345
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_actions",
+      "range": [
+        310,
+        345
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        250,
+        320
+      ],
+      "steps": [
+        250,
+        264,
+        278,
+        292,
+        306,
+        320
+      ]
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_actions",
+      "range": [
+        250,
+        320
+      ],
+      "stride": 3
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_frames",
+      "range": [
+        495,
+        512
+      ],
+      "steps": [
+        495,
+        501,
+        506,
+        512
+      ]
+    }
+  ],
+  "inspected_steps_count": 32,
+  "causal_path": {
+    "t_cause": 316,
+    "failure_event_window": [
+      316,
+      324
+    ],
+    "failure_mechanism": "premature_gripper_release",
+    "evidence_summary": "At step=317 the mug is upright on the table beside the rack post, still held by the right gripper, with its handle not engaged on the angled peg. At step=316 R_grip jumps 0.006->0.999 (commanded open) while the mug is unhung, and at step=320 R_arm_dL2=0.5516 (the largest arm displacement of the episode) as the arm retracts. By step=324 the mug is lying on its side on the table, and it stays on its side through step=512 with the right gripper closed (0.01) but not grasping it.",
+    "counterfactual_think": "At t_cause=316 the mug is upright and still firmly held by the right gripper, but its handle is not hooked over the rack peg. If the gripper opens and the arm retracts unchanged, the unsupported mug is swept by the fast retraction (dL2=0.55 at step=320) and tips onto its side by step=324, after which all re-grasp attempts fail. The preventive correction at step=316 is to keep the gripper closed, translate/rotate the mug so the handle loop is seated over the angled peg, and only then open the gripper and retract slowly."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "uncertain",
+    "t_recovery": 512,
+    "recovery_rationale": "At step=512 the white mug lies on its side on the table surface, fully inside the camera view and within the reachable workspace, but in an abnormal tipped orientation and in tight proximity to the dark gray rack base and post. The right gripper is closed (0.01) and adjacent to the mug without holding it.",
+    "recovery_think": "The mug is reachable but tipped on its side right against the rack base, so an in-place recovery would first need to open the right gripper, back off slightly to clear the rack post, re-grasp the mug body from the side, stand it upright, and then re-align the handle over the angled peg before releasing. Feasibility depends on whether the gripper can get clean approach clearance between the mug and the rack base without knocking it further."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 52,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.992,
+          "curr_val": 0.001
+        },
+        {
+          "step": 123,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.16,
+          "curr_val": 0.993
+        }
+      ],
+      "right": [
+        {
+          "step": 205,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.993,
+          "curr_val": 0.0
+        },
+        {
+          "step": 316,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.999
+        },
+        {
+          "step": 401,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.975,
+          "curr_val": 0.147
+        },
+        {
+          "step": 403,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.022,
+          "curr_val": 0.864
+        },
+        {
+          "step": 410,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.857,
+          "curr_val": 0.103
+        },
+        {
+          "step": 413,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.014,
+          "curr_val": 0.928
+        },
+        {
+          "step": 414,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.928,
+          "curr_val": 0.215
+        },
+        {
+          "step": 415,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.215,
+          "curr_val": 0.842
+        },
+        {
+          "step": 416,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.842,
+          "curr_val": 0.0
+        },
+        {
+          "step": 434,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.039,
+          "curr_val": 0.994
+        },
+        {
+          "step": 508,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.709,
+          "curr_val": 0.389
+        },
+        {
+          "step": 509,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.389,
+          "curr_val": 0.817
+        },
+        {
+          "step": 510,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.817,
+          "curr_val": 0.048
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.0074,
+          0.0578,
+          0.7706
+        ],
+        "delta_xyz_norm": 0.1705,
+        "up_z_at_t_now": 0.0938
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.1603,
+          0.1481,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 62252,
+    "completion": 7976,
+    "total": 70228
+  },
+  "total_latency_sec": 182.442,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "causal_description_present": true,
+    "all_valid": true
+  }
+}

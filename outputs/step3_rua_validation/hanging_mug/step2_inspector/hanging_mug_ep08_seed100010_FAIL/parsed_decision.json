@@ -1,0 +1,228 @@
+{
+  "episode_name": "hanging_mug_ep08_seed100010_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100010,
+  "model": "deepseek-flash",
+  "t_stall": 288,
+  "t_now": 384,
+  "trigger_reason": "progress_regression(peak=0.890, curr=0.732, drop=0.158)",
+  "queries_used": 8,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        180,
+        320
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        250,
+        320
+      ],
+      "steps": [
+        250,
+        264,
+        278,
+        292,
+        306,
+        320
+      ]
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        320,
+        383
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        320,
+        384
+      ],
+      "steps": [
+        320,
+        333,
+        346,
+        358,
+        371,
+        384
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        288,
+        304
+      ],
+      "steps": [
+        288,
+        291,
+        294,
+        298,
+        301,
+        304
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        196,
+        250
+      ],
+      "steps": [
+        196,
+        207,
+        218,
+        228,
+        239,
+        250
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        293,
+        299
+      ],
+      "steps": [
+        293,
+        294,
+        295,
+        297,
+        298,
+        299
+      ]
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        376,
+        384
+      ],
+      "steps": [
+        376,
+        380,
+        384
+      ]
+    }
+  ],
+  "inspected_steps_count": 33,
+  "causal_path": {
+    "t_cause": 294,
+    "failure_event_window": [
+      294,
+      300
+    ],
+    "failure_mechanism": "slip_while_gripper_closed",
+    "evidence_summary": "At step=293 and step=294 the mug is still held in the right gripper, tilted roughly 45 degrees with its handle pressed against the rack peg, while telemetry shows R_grip=0.000 (commanded closed) and R_arm_dL2 only 0.0044-0.0058. At step=295 the mug is visibly mid-air and falling, and by step=297 it lies on its side on the table; R_grip remains 0.000 through step=299 and only opens at step=300 (R_OPEN), confirming the mug slipped out of the closed fingers rather than being released by command. The subsequent retry (R_CLOSE at step=348, R_OPEN at step=382) never re-secured the mug, which is still tipped at step=384.",
+    "counterfactual_think": "At step=294 the mug is still in contact with the closed right gripper but is held at a shallow, tilted rim/body contact with its handle jammed against the rack peg. Continuing the same advance/push causes the mug to slip out of the closed fingers and drop onto the table (observed at step=295-297). Preventive correction at step=294: halt the advance, back the gripper off slightly, re-seat the grasp deeper on the mug body (or re-orient the wrist so the handle axis aligns with the peg) before re-approaching the rack."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "uncertain",
+    "t_recovery": 384,
+    "recovery_rationale": "At step=384 the mug lies tipped on its side on the table inside the reachable workspace, mouth facing up-left with the handle exposed, and the right gripper is open and positioned immediately adjacent; there is no occlusion, boundary contact, or wedging, but the abnormal tipped orientation and proximity to the rack base mean in-place recovery requires a re-grasp and re-orientation.",
+    "recovery_think": "Approach the tipped mug from above with the open right gripper, close on the mug body/handle, lift and rotate it back to an upright orientation, then align the handle with the rack peg and hook it on. Because the mug is on its side next to the rack base, the planner should verify gripper clearance from the rack before closing."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 384,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 55,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.991,
+          "curr_val": 0.024
+        },
+        {
+          "step": 116,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.002,
+          "curr_val": 0.591
+        }
+      ],
+      "right": [
+        {
+          "step": 199,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.907,
+          "curr_val": 0.379
+        },
+        {
+          "step": 300,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.004,
+          "curr_val": 0.999
+        },
+        {
+          "step": 348,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.913,
+          "curr_val": 0.009
+        },
+        {
+          "step": 382,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.003,
+          "curr_val": 1.0
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.0968,
+          -0.1506,
+          0.7399
+        ],
+        "delta_xyz_norm": 0.3425,
+        "up_z_at_t_now": 1.0
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.1009,
+          0.1338,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 53033,
+    "completion": 11314,
+    "total": 64347
+  },
+  "total_latency_sec": 463.038,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "causal_description_present": true,
+    "all_valid": true
+  }
+}

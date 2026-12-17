@@ -1,0 +1,226 @@
+{
+  "episode_name": "hanging_mug_ep09_seed100011_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100011,
+  "model": "deepseek-flash",
+  "t_stall": 320,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=0.012, win_delta=0.007, curr=0.986)",
+  "queries_used": 9,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        190,
+        330
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        240,
+        330
+      ],
+      "steps": [
+        240,
+        258,
+        276,
+        294,
+        312,
+        330
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        325
+      ],
+      "steps": [
+        300,
+        305,
+        310,
+        315,
+        320,
+        325
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_actions",
+      "range": [
+        300,
+        325
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        255,
+        300
+      ],
+      "steps": [
+        255,
+        264,
+        273,
+        282,
+        291,
+        300
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        440,
+        512
+      ],
+      "steps": [
+        440,
+        464,
+        488,
+        512
+      ]
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_actions",
+      "range": [
+        330,
+        511
+      ],
+      "stride": 15
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        315,
+        345
+      ],
+      "steps": [
+        315,
+        321,
+        327,
+        333,
+        339,
+        345
+      ]
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_frames",
+      "range": [
+        470,
+        512
+      ],
+      "steps": [
+        470,
+        478,
+        487,
+        495,
+        504,
+        512
+      ]
+    }
+  ],
+  "inspected_steps_count": 37,
+  "causal_path": {
+    "t_cause": 313,
+    "failure_event_window": [
+      314,
+      321
+    ],
+    "failure_mechanism": "misaligned_placement",
+    "evidence_summary": "The right gripper closed on the mug at step 205 (R_grip 0.998->0.000) and carried it to the rack (R_arm_dL2 up to 0.117 at step 270). Frames step=300, 305, 310 and 315 show the mug held tilted beside the rack post with its handle pointing up/away, not looped over the post. At step 314-315 R_grip jumped 0.026->0.456->0.999 (commanded open) while the handle was unengaged; by step 320-321 the mug is lying on its side on the tabletop near the far border, with R_arm_dL2 spiking 0.4516 at step 320 as the arm retracted, and it stays there through step 512 with no further grasp attempt (R_grip ~1.0).",
+    "counterfactual_think": "At t_cause=313 the mug is still firmly held (R_grip=0.024) beside the rack post, but the handle loop is not aligned over the post. Continuing unchanged, the commanded open at step 314-315 releases the mug in mid-air and it drops onto the table (as observed at step 320-321). Preventive action at step 313: keep the gripper closed, translate/rotate the wrist so the handle loop passes over the rack post, verify engagement, and only then open the gripper."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "uncertain",
+    "t_recovery": 512,
+    "recovery_rationale": "At step=512 the mug lies on its side on the tabletop near the far border, partially clipped by the top edge of the camera frame, with its handle visible; the right arm is parked nearby with the gripper open (R_grip=0.999). The mug is still on the table and not fallen off, but it is tipped, displaced, and close to the rack base fixture.",
+    "recovery_think": "In-place recovery appears plausible but needs planner verification: re-approach the mug with the right arm, re-grasp it (by the handle or body) from its tipped pose, lift it clear of the table, align the handle loop over the rack post, and only release after engagement is confirmed."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.0
+        },
+        {
+          "step": 118,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.098,
+          "curr_val": 0.957
+        }
+      ],
+      "right": [
+        {
+          "step": 202,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.259
+        },
+        {
+          "step": 315,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.456,
+          "curr_val": 0.999
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.0438,
+          0.2691,
+          0.778
+        ],
+        "delta_xyz_norm": 0.3282,
+        "up_z_at_t_now": 0.0395
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.262,
+          0.1455,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 60684,
+    "completion": 13386,
+    "total": 74070
+  },
+  "total_latency_sec": 512.725,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "causal_description_present": true,
+    "all_valid": true
+  }
+}

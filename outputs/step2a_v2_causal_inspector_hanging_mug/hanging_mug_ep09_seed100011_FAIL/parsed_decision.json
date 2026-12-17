@@ -1,0 +1,231 @@
+{
+  "episode_name": "hanging_mug_ep09_seed100011_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100011,
+  "model": "deepseek-flash",
+  "t_stall": 320,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=0.012, win_delta=0.007, curr=0.986)",
+  "queries_used": 10,
+  "max_queries": 10,
+  "over_budget_interceptions": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_actions",
+      "range": [
+        190,
+        330
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        240,
+        340
+      ],
+      "steps": [
+        240,
+        260,
+        280,
+        300,
+        320,
+        340
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        322
+      ],
+      "steps": [
+        300,
+        304,
+        309,
+        313,
+        318,
+        322
+      ]
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        340,
+        512
+      ],
+      "steps": [
+        340,
+        374,
+        409,
+        443,
+        478,
+        512
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        196,
+        240
+      ],
+      "steps": [
+        196,
+        205,
+        214,
+        222,
+        231,
+        240
+      ]
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_actions",
+      "range": [
+        100,
+        200
+      ],
+      "stride": 5
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        313,
+        322
+      ],
+      "steps": [
+        313,
+        315,
+        317,
+        318,
+        320,
+        322
+      ]
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_actions",
+      "range": [
+        310,
+        325
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_actions",
+      "range": [
+        330,
+        511
+      ],
+      "stride": 10
+    },
+    {
+      "turn": 6,
+      "tool": "inspect_frames",
+      "range": [
+        470,
+        512
+      ],
+      "steps": [
+        470,
+        478,
+        487,
+        495,
+        504,
+        512
+      ]
+    }
+  ],
+  "inspected_steps_count": 33,
+  "causal_path": {
+    "t_cause": 313,
+    "failure_event_window": [
+      314,
+      322
+    ],
+    "failure_mechanism": "premature_gripper_release",
+    "evidence_summary": "Right arm held the mug with R_grip=0.000-0.024 through step 313 while frames 300-313 show the mug tilted beside the rack hook with its handle not yet threaded onto the hook. At step 314-315 R_grip was commanded open (0.024->0.456->0.999) and frames 315/317/318 show the mug tipping and falling, landing on the table by step 320-322 (R_arm_dL2 spike 0.4516 at step 320). From step 322 to 512 the mug lies on its side at the far top table border with the right gripper open and parked away.",
+    "counterfactual_think": "At step 313 the mug is still firmly held (R_grip=0.024) but its handle is only adjacent to, not engaged over, the rack hook. Continuing unchanged, the gripper opens at 314-315 and the unsupported mug drops to the table and rolls to the far border. The preventive correction at step 313 is to keep the gripper closed and translate/rotate the wrist so the handle loop passes over the hook before releasing."
+  },
+  "recovery_path": {
+    "recovery_feasibility": "unrecoverable",
+    "t_recovery": 512,
+    "recovery_rationale": "At step 512 the mug lies on its side at the far top border of the table, partially cropped by the camera frame, with the handle oriented away from the gripper; the right arm is parked at the right side with an open gripper and the left arm is at the left frame edge.",
+    "recovery_think": null
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.0
+        },
+        {
+          "step": 118,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.098,
+          "curr_val": 0.957
+        }
+      ],
+      "right": [
+        {
+          "step": 202,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.259
+        },
+        {
+          "step": 315,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.456,
+          "curr_val": 0.999
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.0438,
+          0.2691,
+          0.778
+        ],
+        "delta_xyz_norm": 0.3282,
+        "up_z_at_t_now": 0.0395
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.262,
+          0.1455,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 76261,
+    "completion": 12687,
+    "total": 88948
+  },
+  "total_latency_sec": 105.49,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}
