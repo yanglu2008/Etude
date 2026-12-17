@@ -1,17 +1,18 @@
-"""Pure-CPU VLM Agent Client (`deepseek-flash`) driving the Resident Sim Server over HTTP.
+"""CPU-side VLM recovery agent for the resident simulator workers.
 
-Decouples LLM reasoning from GPU 0 simulation: talks strictly to `sim_server.py` (`127.0.0.1:18102`),
-auto early-stops on `check_success == True`, triggers Pass 2 clean contiguous recording, and renders
-`rescue_preview.mp4` + `result.json` + `conversation_trace.json`.
+Call simulator tools over HTTP, stop exploration on task success, and request
+the independent Pass 2 recording. Archive model exchanges and simulator observations.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import queue
 import random
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ import requests
 import torch
 import yaml
 
+from etude.serving.vlm_http import check_model_response
 from .agent_tools import RUA_SYSTEM_PROMPT, RUA_TOOL_SCHEMAS
 
 ETUDE_ROOT = Path(__file__).resolve().parents[3]
@@ -37,6 +39,56 @@ _ACTION_TOOLS = frozenset(
     }
 )
 _READ_TOOLS = frozenset({"get_scene_state", "get_object_details", "compute_geometry"})
+
+
+def _compact_tool_result(result: Dict[str, Any], discarded: bool) -> Dict[str, Any]:
+    keys = (
+        "ok", "error", "rolled_back", "rolled_back_to", "dropped_steps", "step_idx",
+        "stack_depth", "check_success", "planning_failure", "object_id", "model_name",
+        "arm", "reachable", "num_feasible", "pre_grasp_feasible", "requires_held_object", "grasp_contact",
+        "unchanged_since_turn", "observation_status",
+    )
+    compact = {key: result[key] for key in keys if key in result}
+    if discarded:
+        compact["observation"] = "Discarded by rollback. The tool call is historical."
+        return compact
+    state = result.get("scene_state")
+    if state:
+        compact["scene_state"] = {
+            "check_success": state["check_success"],
+            "object_positions": {
+                oid: obj["pose_xyz_wxyz"][:3] for oid, obj in state["objects"].items()
+            },
+            "active_contacts": state["active_contacts"],
+        }
+    if not compact:
+        compact["observation"] = "Earlier geometry result. Query again if needed."
+    return compact
+
+
+def _request_messages(
+    messages: List[Dict[str, Any]], observations: Dict[int, Dict[str, Any]]
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Keep protocol pairing and recent observations while compacting old tool results."""
+    live = [entry for entry in observations.values() if not entry["discarded"]]
+    recent_turns = set(sorted({entry["turn"] for entry in live})[-2:])
+    state_turns = set(sorted({entry["turn"] for entry in live if entry["image"]})[-2:])
+    request = list(messages)
+    compacted = 0
+    for index, entry in observations.items():
+        discarded = entry["discarded"]
+        has_scene = "scene_state" in entry["result"]
+        keep = entry["turn"] in (state_turns if has_scene else recent_turns)
+        if discarded or not keep:
+            content = json.dumps(_compact_tool_result(entry["result"], discarded), ensure_ascii=False)
+            request[index] = {**request[index], "content": content}
+            compacted += 1
+    image_count = sum(
+        item.get("type") == "image_url"
+        for msg in request if isinstance(msg.get("content"), list)
+        for item in msg["content"]
+    )
+    return request, {"images": image_count, "compacted_tool_results": compacted}
 
 
 class SimServerClient:
@@ -143,12 +195,14 @@ class PrivilegedRUAAgent:
         self.log_prefix = str(log_prefix)
         self.sim = SimServerClient(base_url=sim_url)
 
-    def _call_chat_stream(self, messages: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], float]:
+    def _call_chat_stream(
+        self, messages: List[Dict[str, Any]], tool_choice: str = "auto"
+    ) -> Tuple[Dict[str, Any], float]:
         payload = {
             "model": self.model,
             "messages": messages,
             "tools": RUA_TOOL_SCHEMAS,
-            "tool_choice": "auto",
+            "tool_choice": tool_choice,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "stream": True,
@@ -170,9 +224,7 @@ class PrivilegedRUAAgent:
                     timeout=(20, 240),
                     stream=True,
                 ) as resp:
-                    if resp.status_code == 429 or resp.status_code >= 500:
-                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                    resp.raise_for_status()
+                    check_model_response(resp)
 
                     reasoning_parts: List[str] = []
                     content_parts: List[str] = []
@@ -231,12 +283,13 @@ class PrivilegedRUAAgent:
                 )
             except Exception as exc:
                 last_err = exc
-                wait = min(30.0, 2.0 * (2 ** (attempt - 1)) + random.uniform(0.2, 1.5))
+                wait = max(getattr(exc, "retry_after_s", 0.0), min(30.0, 2.0 * (2 ** (attempt - 1)))) + random.uniform(0.2, 1.5)
                 print(
                     f"  {self.log_prefix}[RUA API retry {attempt}/{self.max_retries}] model={self.model} err={exc} (sleep {wait:.1f}s)",
                     flush=True,
                 )
-                time.sleep(wait)
+                if attempt < self.max_retries:
+                    time.sleep(wait)
         raise RuntimeError(f"RUA VLM API failed after {self.max_retries} attempts: {last_err}")
 
     def rescue_single_attempt(
@@ -307,6 +360,43 @@ class PrivilegedRUAAgent:
             {"role": "system", "content": RUA_SYSTEM_PROMPT},
             {"role": "user", "content": turn0_blocks},
         ]
+        observations: Dict[int, Dict[str, Any]] = {}
+        read_results: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+        current_depth = 0
+
+        def archive_image(filename: str, encoded: Optional[str]) -> Optional[str]:
+            if not encoded:
+                return None
+            image_dir = out_dir / "observations"
+            image_dir.mkdir(exist_ok=True)
+            path = image_dir / filename
+            path.write_bytes(base64.b64decode(encoded))
+            return str(path.relative_to(out_dir))
+
+        def add_observation(
+            turn: int, log: Dict[str, Any], result: Dict[str, Any], image: Optional[str]
+        ) -> None:
+            nonlocal current_depth
+            new_depth = result.get("stack_depth", current_depth)
+            if result.get("ok") and "rolled_back_to" in result:
+                for entry in observations.values():
+                    if entry["depth"] > new_depth and entry["discarded"] is False:
+                        entry["discarded"] = True
+                        entry["log"]["discarded_by_rollback_at_turn"] = turn
+            current_depth = new_depth
+            observations[len(messages)] = {
+                "turn": turn, "depth": current_depth, "discarded": False, "result": result,
+                "image": bool(image), "log": log,
+            }
+            content: Any = json.dumps(result, ensure_ascii=False)
+            if image:
+                content = [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image}"}},
+                    {"type": "text", "text": content},
+                ]
+            messages.append({"role": "tool", "tool_call_id": log["id"], "content": content})
+            log["result"] = result
+            log["image"] = archive_image(f"turn{turn:02d}_tool{len(observations):03d}.jpg", image)
 
         trace_turns: List[Dict[str, Any]] = [
             {
@@ -319,6 +409,7 @@ class PrivilegedRUAAgent:
                     "s0_capture_ms": reset_res.get("s0_capture_ms"),
                 },
                 "text": turn0_text,
+                "image": archive_image("turn00_takeover.jpg", init_img_b64),
             }
         ]
 
@@ -327,6 +418,7 @@ class PrivilegedRUAAgent:
         auto_rollback_count = 0
         read_queries_used = 0
         consecutive_length_trunc = 0
+        truncated_turns = 0
         pass1_success = bool(init_state.get("check_success", False))
         declared_infeasible_reason: Optional[str] = None
         termination_reason = "budget_exhausted"
@@ -343,7 +435,9 @@ class PrivilegedRUAAgent:
                 termination_reason = "action_budget_exhausted"
                 break
 
-            resp, latency = self._call_chat_stream(messages)
+            request, context_metrics = _request_messages(messages, observations)
+            tool_choice = "required" if consecutive_length_trunc else "auto"
+            resp, latency = self._call_chat_stream(request, tool_choice=tool_choice)
             total_api_sec += latency
             usage = resp.get("usage") or {}
             total_tokens["prompt"] += int(usage.get("prompt_tokens", 0) or 0)
@@ -358,13 +452,16 @@ class PrivilegedRUAAgent:
                 "api_latency_sec": round(latency, 3),
                 "finish_reason": fin_reason,
                 "usage": usage,
+                "request_context": context_metrics,
+                "tool_choice": tool_choice,
                 "reasoning_content": resp.get("reasoning_content"),
                 "content": resp.get("content"),
                 "tool_calls": [],
             }
 
-            if not tool_calls:
+            if not tool_calls or fin_reason == "length":
                 if fin_reason == "length":
+                    truncated_turns += 1
                     consecutive_length_trunc += 1
                     print(
                         f"    {self.log_prefix}[Turn {turn_idx}] TRUNCATED (length, {latency:.1f}s, comp_tok={usage.get('completion_tokens')}) "
@@ -376,7 +473,8 @@ class PrivilegedRUAAgent:
                         "Keep your reasoning brief (2–3 sentences) and immediately invoke the single most "
                         "appropriate tool for the current scene state, or call `declare_infeasible` if recovery is impossible."
                     )
-                    assistant_placeholder = resp.get("content") or "[Response truncated due to token limit before tool call.]"
+                    assistant_placeholder = "[Previous response was cut off before a complete tool turn.]"
+                    turn_rec["unexecuted_tool_calls"] = tool_calls
                     messages.append({"role": "assistant", "content": assistant_placeholder})
                     messages.append({"role": "user", "content": nudge})
                     turn_rec["nudge"] = nudge
@@ -399,6 +497,9 @@ class PrivilegedRUAAgent:
                 continue
 
             consecutive_length_trunc = 0
+            for index, tc in enumerate(tool_calls):
+                if not tc.get("id"):
+                    tc["id"] = f"call_{turn_idx}_{index}"
             assistant_msg: Dict[str, Any] = {"role": "assistant", "content": resp.get("content"), "tool_calls": tool_calls}
             messages.append(assistant_msg)
 
@@ -408,6 +509,8 @@ class PrivilegedRUAAgent:
                 raw_args = (tc.get("function") or {}).get("arguments", "{}")
                 try:
                     parsed_args = json.loads(raw_args) if raw_args else {}
+                    if not isinstance(parsed_args, dict):
+                        raise ValueError("Expected a JSON object")
                 except Exception as exc:
                     parsed_args = {"_parse_error": str(exc), "_raw": raw_args}
 
@@ -430,7 +533,16 @@ class PrivilegedRUAAgent:
 
                 if fn_name in _READ_TOOLS:
                     read_queries_used += 1
-                    if fn_name == "get_scene_state":
+                    read_key = json.dumps([fn_name, parsed_args], sort_keys=True)
+                    cached = read_results.get(read_key)
+                    if cached is not None:
+                        cached_turn, cached_result = cached
+                        sim_res = {
+                            **cached_result,
+                            "unchanged_since_turn": cached_turn,
+                            "observation_status": "This exact query was already answered at the current checkpoint. Use the result or change the query parameters.",
+                        }
+                    elif fn_name == "get_scene_state":
                         sim_res = self.sim.scene_state(include_image=True)
                     elif fn_name == "get_object_details":
                         sim_res = self.sim.object_details(str(parsed_args.get("object_id", "")))
@@ -440,16 +552,10 @@ class PrivilegedRUAAgent:
                             params=parsed_args.get("params") or {},
                         )
                     img_b64 = sim_res.pop("head_rgb_b64", None)
-                    txt = json.dumps(sim_res, ensure_ascii=False)
-                    if img_b64:
-                        content: Any = [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                            {"type": "text", "text": txt},
-                        ]
-                    else:
-                        content = txt
-                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": content})
-                    tc_log["status"] = "ok"
+                    if cached is None:
+                        read_results[read_key] = (turn_idx, sim_res)
+                    add_observation(turn_idx, tc_log, sim_res, img_b64)
+                    tc_log["status"] = "cached" if cached is not None else "ok"
                     tc_log["result_summary"] = sim_res if fn_name != "get_scene_state" else {
                         "stack_depth": sim_res.get("stack_depth"),
                         "check_success": (sim_res.get("scene_state") or {}).get("check_success"),
@@ -476,19 +582,13 @@ class PrivilegedRUAAgent:
                         sim_res = self.sim.exec_tool(fn_name, parsed_args)
                         if sim_res.get("rolled_back"):
                             auto_rollback_count += 1
+                    if sim_res.get("ok"):
+                        read_results.clear()
 
                     img_b64 = sim_res.pop("head_rgb_b64", None)
                     chk = bool((sim_res.get("scene_state") or {}).get("check_success", False))
                     sim_res["action_budget_remaining"] = f"{self.max_action_ops - action_ops_used}/{self.max_action_ops}"
-                    txt = json.dumps(sim_res, ensure_ascii=False)
-                    if img_b64:
-                        content = [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                            {"type": "text", "text": txt},
-                        ]
-                    else:
-                        content = txt
-                    messages.append({"role": "tool", "tool_call_id": tc_id, "content": content})
+                    add_observation(turn_idx, tc_log, sim_res, img_b64)
                     tc_log.update(
                         {
                             "status": "ok" if sim_res.get("ok") else "failed_rolled_back",
@@ -572,6 +672,7 @@ class PrivilegedRUAAgent:
             "termination_reason": termination_reason,
             "declared_infeasible_reason": declared_infeasible_reason,
             "exploration_action_ops": action_ops_used,
+            "truncated_turns": truncated_turns,
             "read_queries_used": read_queries_used,
             "explicit_rollbacks": rollback_count,
             "auto_plan_rollbacks": auto_rollback_count,
@@ -581,6 +682,7 @@ class PrivilegedRUAAgent:
             "pass2_integrity_passed": bool(pass2_res.get("integrity_passed")) if pass2_res else False,
             "pass2_integrity_errors": pass2_res.get("integrity_errors", []) if pass2_res else [],
             "pass2_replay_error": pass2_res.get("replay_error") if pass2_res else None,
+            "pass2_replay_mode": pass2_res.get("replay_mode") if pass2_res else None,
             "pass2_used_fresh_reset_fallback": bool(pass2_res.get("used_fresh_reset_fallback", False)) if pass2_res else False,
             "hard_gate_passed": bool(pass2_res.get("hard_gate_passed")) if pass2_res else False,
             "clean_steps": int(pass2_res.get("clean_steps", 0)) if pass2_res else 0,
@@ -776,10 +878,12 @@ def run_batch(
                         }
                         att1_dir = out_t1 / "attempt1_minus6"
                         att1_dir.mkdir(parents=True, exist_ok=True)
-                        for fname in ("result.json", "conversation_trace.json"):
+                        for fname in ("result.json", "conversation_trace.json", "observations"):
                             src_f = out_t1 / fname
-                            if src_f.exists():
-                                (att1_dir / fname).write_text(src_f.read_text(encoding="utf-8"), encoding="utf-8")
+                            if src_f.is_dir():
+                                shutil.copytree(src_f, att1_dir / fname, dirs_exist_ok=True)
+                            elif src_f.is_file():
+                                shutil.copy2(src_f, att1_dir / fname)
                         print(
                             f"{prefix}RETRY attempt 1 failed ({res1['termination_reason']}); retrying at t_start={t_start_retry} (t_cause-16)",
                             flush=True,
@@ -838,7 +942,20 @@ def run_batch(
     with ThreadPoolExecutor(max_workers=num_workers) as pool:
         future_map = {pool.submit(_execute_job, j): j for j in runnable_jobs}
         for fut in as_completed(future_map):
-            res = fut.result()
+            try:
+                res = fut.result()
+            except (RuntimeError, requests.RequestException) as exc:
+                _, track, record = future_map[fut]
+                res = {
+                    "episode_name": record["episode_name"], "task_name": record["task_name"],
+                    "seed": record["seed"], "track": track, "model": model,
+                    "termination_reason": "execution_error", "error": str(exc),
+                    "hard_gate_passed": False, "clean_steps": 0, "recorded_frames": 0,
+                }
+                path = output_dir / res["episode_name"] / track / "result.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+                print(f"[RUABatch] {res['episode_name']} {track} execution error: {exc}", flush=True)
             with summary_lock:
                 summary_entries.append(res)
 

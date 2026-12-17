@@ -13,6 +13,8 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 import yaml
 
+from .scene_objects import DiscoveredObject, discover_scene_objects
+
 
 @contextmanager
 def RoboTwinContext(sim_root: Path) -> Iterator[Path]:
@@ -139,28 +141,29 @@ def capture_head_rgb(task_env: Any) -> np.ndarray:
     return (rgba * 255).clip(0, 255).astype(np.uint8)[:, :, :3].copy()
 
 
-def snapshot_env_state(task_env: Any) -> Dict[str, Any]:
-    """Capture current 14-D robot qpos and key task actor 7-D poses [x,y,z,qw,qx,qy,qz]."""
+def snapshot_env_state(
+    task_env: Any, objects: Optional[Dict[str, DiscoveredObject]] = None
+) -> Dict[str, Any]:
+    """Capture current robot joints and world poses keyed by discovered scene object ID."""
     left_q = list(task_env.robot.get_left_arm_jointState())
     right_q = list(task_env.robot.get_right_arm_jointState())
     qpos = np.asarray(left_q + right_q, dtype=np.float64)
 
+    if objects is None:
+        objects = discover_scene_objects(task_env)
     actor_poses: Dict[str, np.ndarray] = {}
-    for attr_name in ("mug", "rack", "object", "block", "bottle", "cup", "plate", "can", "bowl"):
-        actor = getattr(task_env, attr_name, None)
-        if actor is not None and hasattr(actor, "get_pose"):
-            try:
-                p = actor.get_pose()
-                actor_poses[attr_name] = np.concatenate(
-                    [np.asarray(p.p, dtype=np.float64), np.asarray(p.q, dtype=np.float64)]
-                )
-            except Exception:
-                pass
+    actor_colors: Dict[str, Tuple[float, float, float]] = {}
+    for object_id, obj in objects.items():
+        pose = obj.wrapper.get_pose()
+        actor_poses[object_id] = np.concatenate([pose.p, pose.q]).astype(np.float64)
+        if obj.solid_color_rgb is not None:
+            actor_colors[object_id] = obj.solid_color_rgb
 
     return {
         "step": int(task_env.take_action_cnt),
         "qpos": qpos,
         "actor_poses": actor_poses,
+        "actor_colors_rgb": actor_colors,
     }
 
 

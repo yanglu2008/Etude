@@ -364,6 +364,7 @@ class TrajectoryDatabase:
 
             poses0 = snaps[init_step].get("actor_poses") or {}
             poses_now = snaps[snap_step_now].get("actor_poses") or {}
+            colors_now = snaps[snap_step_now].get("actor_colors_rgb") or {}
             exclude_tokens = ("robot", "arm", "aloha", "agilex", "piper", "panda", "table", "ground", "floor", "wall")
 
             for actor_name, pose_now in poses_now.items():
@@ -388,6 +389,8 @@ class TrajectoryDatabase:
                     "delta_xyz_norm": round(delta_xyz_norm, 4),
                     "up_z_at_t_now": round(up_z_now, 4),
                 }
+                if actor_name in colors_now:
+                    objects[str(actor_name)]["solid_color_rgb"] = list(colors_now[actor_name])
 
         return {
             "snapshot_step_used": snap_step_now,

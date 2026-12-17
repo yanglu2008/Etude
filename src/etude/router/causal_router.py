@@ -21,6 +21,8 @@ import numpy as np
 import requests
 import torch
 import yaml
+
+from etude.serving.vlm_http import check_model_response
 from PIL import Image
 
 ETUDE_ROOT = Path(__file__).resolve().parents[3]
@@ -464,9 +466,7 @@ class CausalRouter:
                     timeout=(20, 120),
                     stream=True,
                 ) as resp:
-                    if resp.status_code == 429 or resp.status_code >= 500:
-                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                    resp.raise_for_status()
+                    check_model_response(resp)
 
                     reasoning_parts: List[str] = []
                     content_parts: List[str] = []
@@ -519,7 +519,7 @@ class CausalRouter:
                 return assembled, latency
             except Exception as exc:
                 last_err = exc
-                wait = min(15.0, 2.5 * attempt)
+                wait = max(getattr(exc, "retry_after_s", 0.0), min(15.0, 2.5 * attempt))
                 print(
                     f"  [API retry {attempt}/{self.max_retries}] model={self.model} err={exc} (sleep {wait:.1f}s)",
                     flush=True,

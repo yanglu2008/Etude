@@ -20,6 +20,8 @@ import matplotlib.patches as patches
 import numpy as np
 import requests
 import yaml
+
+from etude.serving.vlm_http import check_model_response
 from PIL import Image
 
 from .trajectory_db import TrajectoryDatabase
@@ -334,6 +336,42 @@ def save_inspector_summary_board(
     plt.close(fig)
 
 
+def _read_diagnosis_path(value: Any) -> Dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _diagnosis_checks(
+    causal: Dict[str, Any], recovery: Dict[str, Any], t_now: int,
+    inspected_steps: set[int], queried_windows: List[Dict[str, Any]],
+) -> Dict[str, bool]:
+    cause, recovery_step = causal.get("t_cause"), recovery.get("t_recovery")
+    feasibility, recovery_thought = recovery.get("recovery_feasibility"), recovery.get("recovery_think")
+    return {
+        "t_cause_lt_t_now": type(cause) is int and 0 <= cause < t_now,
+        "t_cause_grounded": type(cause) is int and (
+            cause in inspected_steps or any(
+                w["range"][0] <= cause <= w["range"][1] and w["range"][1] - w["range"][0] <= 40
+                for w in queried_windows
+            )
+        ),
+        "t_recovery_eq_t_now": type(recovery_step) is int and recovery_step == t_now,
+        "feasibility_valid": feasibility in ("recoverable", "uncertain", "unrecoverable"),
+        "recovery_think_rule_ok": (
+            (feasibility == "unrecoverable" and recovery_thought is None)
+            or (feasibility in ("recoverable", "uncertain") and isinstance(recovery_thought, str) and bool(recovery_thought.strip()))
+        ),
+        "causal_description_present": all(
+            isinstance(causal.get(key), str) and causal[key].strip()
+            for key in ("failure_mechanism", "counterfactual_think")
+        ),
+    }
+
+
 class CausalInspectorHarness:
     """Multi-turn native tool-calling VLM inspector with strict <= t_now guard and 10-query budget."""
 
@@ -396,9 +434,7 @@ class CausalInspectorHarness:
                     timeout=(20, 180),
                     stream=True,
                 ) as resp:
-                    if resp.status_code == 429 or resp.status_code >= 500:
-                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                    resp.raise_for_status()
+                    check_model_response(resp)
 
                     reasoning_parts: List[str] = []
                     content_parts: List[str] = []
@@ -457,7 +493,7 @@ class CausalInspectorHarness:
                 )
             except Exception as exc:
                 last_err = exc
-                wait = min(15.0, 2.5 * attempt)
+                wait = max(getattr(exc, "retry_after_s", 0.0), min(15.0, 2.5 * attempt))
                 print(
                     f"  [API retry {attempt}/{self.max_retries}] model={self.model} err={exc} (sleep {wait:.1f}s)",
                     flush=True,
@@ -510,6 +546,7 @@ class CausalInspectorHarness:
         post_budget_turns = 0
         over_budget_interceptions = 0
         submitted_payload: Optional[Dict[str, Any]] = None
+        attempted_payload: Optional[Dict[str, Any]] = None
         total_tokens = {"prompt": 0, "completion": 0, "total": 0}
         total_latency_sec = 0.0
 
@@ -563,6 +600,8 @@ class CausalInspectorHarness:
                 raw_args = (tc.get("function") or {}).get("arguments", "{}")
                 try:
                     parsed_args = json.loads(raw_args) if raw_args else {}
+                    if not isinstance(parsed_args, dict):
+                        raise ValueError("Expected a JSON object")
                 except Exception as exc:
                     parsed_args = {"_parse_error": str(exc), "_raw": raw_args}
 
@@ -575,11 +614,22 @@ class CausalInspectorHarness:
                         messages.append({"role": "tool", "tool_call_id": tc_id, "content": err_msg})
                         tc_log["status"] = "invalid_args"
                     else:
-                        submitted_payload = parsed_args
-                        messages.append(
-                            {"role": "tool", "tool_call_id": tc_id, "content": "Diagnosis accepted and recorded."}
+                        attempted_payload = parsed_args
+                        checks = _diagnosis_checks(
+                            _read_diagnosis_path(parsed_args.get("causal_path")),
+                            _read_diagnosis_path(parsed_args.get("recovery_path")),
+                            db.t_now, inspected_steps, queried_windows,
                         )
-                        tc_log["status"] = "accepted"
+                        missing = [check for check, passed in checks.items() if not passed]
+                        if missing:
+                            tc_log["status"] = "validation_failed"
+                            tc_log["failed_checks"] = missing
+                            content = f"Diagnosis needs revision. Failed checks: {', '.join(missing)}. Resubmit using inspected evidence at or before t_now."
+                        else:
+                            tc_log["status"] = "accepted"
+                            content = "Diagnosis accepted and recorded."
+                            submitted_payload = parsed_args
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "content": content})
                     turn_record["tool_calls"].append(tc_log)
                     continue
 
@@ -714,51 +764,10 @@ class CausalInspectorHarness:
 
         # Validate dual-track decision & attach offline generic state summary
         state_summary = db.extract_generic_state_summary()
-        cp = (submitted_payload or {}).get("causal_path") or {}
-        rp = (submitted_payload or {}).get("recovery_path") or {}
-        if isinstance(cp, str):
-            try:
-                cp = json.loads(cp)
-            except Exception:
-                cp = {}
-        if isinstance(rp, str):
-            try:
-                rp = json.loads(rp)
-            except Exception:
-                rp = {}
-        if not isinstance(cp, dict):
-            cp = {}
-        if not isinstance(rp, dict):
-            rp = {}
-
-        t_cause = cp.get("t_cause")
-        t_rec = rp.get("t_recovery")
-        feas = rp.get("recovery_feasibility")
-        rec_think = rp.get("recovery_think")
-
-        t_cause_ok = isinstance(t_cause, int) and (0 <= t_cause < db.t_now)
-        t_cause_grounded = isinstance(t_cause, int) and (
-            t_cause in inspected_steps
-            or any(
-                w["range"][0] <= t_cause <= w["range"][1] and (w["range"][1] - w["range"][0]) <= 40
-                for w in queried_windows
-            )
-        )
-        t_rec_ok = (t_rec == db.t_now)
-        feas_ok = feas in ("recoverable", "uncertain", "unrecoverable")
-        rec_think_ok = (
-            (feas == "unrecoverable" and rec_think is None)
-            or (feas in ("recoverable", "uncertain") and isinstance(rec_think, str) and len(rec_think.strip()) > 0)
-        )
-        all_valid = bool(
-            submitted_payload is not None
-            and t_cause_ok
-            and t_rec_ok
-            and feas_ok
-            and rec_think_ok
-            and bool(cp.get("failure_mechanism"))
-            and bool(cp.get("counterfactual_think"))
-        )
+        payload = submitted_payload or attempted_payload or {}
+        cp = _read_diagnosis_path(payload.get("causal_path"))
+        rp = _read_diagnosis_path(payload.get("recovery_path"))
+        checks = _diagnosis_checks(cp, rp, db.t_now, inspected_steps, queried_windows)
 
         parsed_record = {
             "episode_name": db.episode_name,
@@ -779,13 +788,9 @@ class CausalInspectorHarness:
             "total_tokens": total_tokens,
             "total_latency_sec": round(total_latency_sec, 3),
             "_validation": {
-                "submitted": submitted_payload is not None,
-                "t_cause_lt_t_now": t_cause_ok,
-                "t_cause_grounded": t_cause_grounded,
-                "t_recovery_eq_t_now": t_rec_ok,
-                "feasibility_valid": feas_ok,
-                "recovery_think_rule_ok": rec_think_ok,
-                "all_valid": all_valid,
+                "submitted": attempted_payload is not None,
+                **checks,
+                "all_valid": submitted_payload is not None and all(checks.values()),
             },
         }
         (out_dir / "parsed_decision.json").write_text(

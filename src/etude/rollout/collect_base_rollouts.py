@@ -25,6 +25,7 @@ if str(ETUDE_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ETUDE_ROOT / "src"))
 
 from etude.progress import ProgressHead, ProgressStallMonitor, StallTriggerResult
+from etude.serving.vla_client import VLAServerClient
 from etude.sim import (
     RoboTwinContext,
     build_task_args,
@@ -33,6 +34,7 @@ from etude.sim import (
     generate_instruction,
     snapshot_env_state,
 )
+from etude.sim.scene_objects import discover_scene_objects
 from etude.vla import VLActQwenPIPolicy
 
 
@@ -131,10 +133,12 @@ def main() -> None:
     parser.add_argument("--task-config", type=str, default="demo_clean")
     parser.add_argument("--num-episodes", type=int, default=10)
     parser.add_argument("--base-seed", type=int, default=100000)
+    parser.add_argument("--cohort-summary", type=Path, help="Repeat the ordered seeds and exact instructions from an earlier rollout summary")
     parser.add_argument("--exec-steps", type=int, default=32)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--video-fps", type=int, default=20)
     parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--vla-server-url", help="Use a resident VLAct and ProgressHead server for inference")
     parser.add_argument("--output-dir", type=str, required=True)
     # Monitor hyperparams (aligned with ProgressHead robotwin_clean10 config)
     parser.add_argument("--window-chunks", type=int, default=4)
@@ -143,6 +147,20 @@ def main() -> None:
     parser.add_argument("--confirm-chunks", type=int, default=2)
     parser.add_argument("--plateau-tol", type=float, default=0.035)
     args = parser.parse_args()
+
+    cohort = None
+    if args.cohort_summary:
+        stored = json.loads(args.cohort_summary.read_text(encoding="utf-8"))
+        if stored["task_name"] != args.task or stored["task_config"] != args.task_config:
+            parser.error("The cohort must use the requested task and task configuration")
+        cohort = {int(row["seed"]): row["instruction"] for row in stored["episodes"]}
+        if not cohort or len(cohort) != len(stored["episodes"]):
+            parser.error("The cohort must contain unique seeds and one instruction per seed")
+        requested_episodes = len(cohort)
+        seed_candidates = cohort.keys()
+    else:
+        requested_episodes = args.num_episodes
+        seed_candidates = range(args.base_seed, args.base_seed + requested_episodes * 15)
 
     root = Path(args.etude_root).resolve()
     sim_root = root / "simulators" / "RoboTwin" / "simulator"
@@ -156,30 +174,29 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     device = torch.device(args.device)
-    print(f"[Collect] Loading VLAct QwenPI_v4 on {device}...", flush=True)
-    t_load0 = time.perf_counter()
-    policy = VLActQwenPIPolicy(
-        ckpt_dir=vla_ckpt_dir,
-        base_vlm_dir=base_vlm_dir,
-        expert_config_json=expert_cfg_json,
-        vlact_root=vlact_root,
-        device=str(device),
-    )
-
-    prog_ckpt = torch.load(progress_ckpt_path, map_location="cpu", weights_only=False)
-    head = ProgressHead(
-        input_dim=int(prog_ckpt["input_dim"]),
-        hidden_dim=int(prog_ckpt["hidden_dim"]),
-        dropout=0.0,
-    ).to(device)
-    head.load_state_dict(prog_ckpt["state_dict"])
-    head.eval()
-    print(
-        f"[Collect] Models ready in {time.perf_counter()-t_load0:.1f}s | "
-        f"attn={policy.attn_implementation} | unnorm={policy.joint_unnorm_mode} | "
-        f"vram_alloc={torch.cuda.memory_allocated(device)/2**30:.2f}GB",
-        flush=True,
-    )
+    server = VLAServerClient(args.vla_server_url) if args.vla_server_url else None
+    if server:
+        health = server.health()
+        if not health.get("ready"):
+            raise RuntimeError(f"VLA server at {args.vla_server_url} is not ready")
+        print(f"[Collect] Using {health.get('model_name')} at {args.vla_server_url}", flush=True)
+    else:
+        print(f"[Collect] Loading VLAct QwenPI_v4 on {device}...", flush=True)
+        policy = VLActQwenPIPolicy(
+            ckpt_dir=vla_ckpt_dir,
+            base_vlm_dir=base_vlm_dir,
+            expert_config_json=expert_cfg_json,
+            vlact_root=vlact_root,
+            device=str(device),
+        )
+        prog_ckpt = torch.load(progress_ckpt_path, map_location="cpu", weights_only=False)
+        head = ProgressHead(
+            input_dim=int(prog_ckpt["input_dim"]),
+            hidden_dim=int(prog_ckpt["hidden_dim"]),
+            dropout=0.0,
+        ).to(device)
+        head.load_state_dict(prog_ckpt["state_dict"])
+        head.eval()
 
     task_args = build_task_args(sim_root, args.task, args.task_config, enable_depth=False)
     task_env = create_task_env(sim_root, args.task)
@@ -187,13 +204,12 @@ def main() -> None:
     with RoboTwinContext(sim_root):
         from envs.utils.create_actor import UnStableError
 
-    now_seed = int(args.base_seed)
     collected = 0
-    attempts = 0
     episode_metas: List[Dict[str, Any]] = []
 
-    while collected < args.num_episodes and attempts < args.num_episodes * 15:
-        attempts += 1
+    for now_seed in seed_candidates:
+        if collected >= requested_episodes:
+            break
         # 1. Official expert solvability check (matches eval_policy.py)
         with RoboTwinContext(sim_root):
             t_chk = time.perf_counter()
@@ -202,25 +218,30 @@ def main() -> None:
                 ep_info = task_env.play_once()
                 solvable = bool(task_env.plan_success and task_env.check_success())
                 task_env.close_env()
-            except UnStableError:
-                print(f"  [SeedCheck] seed={now_seed} UnStableError -> skip", flush=True)
+            except UnStableError as exc:
                 task_env.close_env()
-                now_seed += 1
+                if cohort is not None:
+                    raise RuntimeError(f"Recorded cohort seed {now_seed} became unstable") from exc
+                print(f"  [SeedCheck] seed={now_seed} UnStableError -> skip", flush=True)
                 continue
             except Exception as exc:
-                print(f"  [SeedCheck] seed={now_seed} error={exc} -> skip", flush=True)
                 task_env.close_env()
-                now_seed += 1
+                if cohort is not None:
+                    raise RuntimeError(f"Expert check failed for cohort seed {now_seed}") from exc
+                print(f"  [SeedCheck] seed={now_seed} error={exc} -> skip", flush=True)
                 continue
 
         if not solvable:
+            if cohort is not None:
+                raise RuntimeError(f"Recorded cohort seed {now_seed} did not pass the expert check")
             print(f"  [SeedCheck] seed={now_seed} unsolvable ({time.perf_counter()-t_chk:.1f}s) -> skip", flush=True)
-            now_seed += 1
             continue
 
-        instruction = generate_instruction(sim_root, args.task, ep_info, now_seed, instruction_type="seen")
+        instruction = cohort[now_seed] if cohort is not None else generate_instruction(
+            sim_root, args.task, ep_info, now_seed, instruction_type="seen"
+        )
         print(
-            f"\n[Episode {collected+1:02d}/{args.num_episodes}] seed={now_seed} "
+            f"\n[Episode {collected+1:02d}/{requested_episodes}] seed={now_seed} "
             f"(seed_check={time.perf_counter()-t_chk:.1f}s) | instr='{instruction}'",
             flush=True,
         )
@@ -255,6 +276,7 @@ def main() -> None:
         with RoboTwinContext(sim_root):
             task_env.setup_demo(now_ep_num=collected, seed=now_seed, is_test=True, **task_args)
             task_env.set_instruction(instruction=instruction)
+            scene_objects = discover_scene_objects(task_env)
             step_lim = int(args.max_steps) if args.max_steps is not None else int(task_env.step_lim)
 
             chunk_idx = 0
@@ -269,25 +291,28 @@ def main() -> None:
                 if cur_step == 0 and len(full_video_frames) == 0:
                     full_video_frames.append(head_rgb.copy())
 
-                snap = snapshot_env_state(task_env)
+                snap = snapshot_env_state(task_env, scene_objects)
                 snap["head_rgb"] = head_rgb.copy()
                 chunk_snapshots.append(snap)
 
                 t_vla0 = time.perf_counter()
-                action_chunk, h_curr = policy.predict_chunk_and_feature(
-                    images_rgb=[head_rgb, left_rgb, right_rgb],
-                    instruction=instruction,
-                    seed=42 + chunk_idx,
-                )
-                h_prev = (
-                    None
-                    if monitor.window_start_pooled_emb is None
-                    else monitor.window_start_pooled_emb.to(device)
-                )
-                with torch.no_grad():
-                    p_out = head(h_curr.to(device), h_prev=h_prev)
-                    p_val = float(p_out["progress"][0].item())
-                    dp_val = float(p_out["delta_progress"][0].item()) if "delta_progress" in p_out else 0.0
+                images = [head_rgb, left_rgb, right_rgb]
+                h_prev = monitor.window_start_pooled_emb
+                if server:
+                    prediction = server.predict(
+                        images, instruction, seed=42 + chunk_idx,
+                        h_prev=h_prev.numpy() if h_prev is not None else None, return_emb=True,
+                    )
+                    action_chunk = prediction["actions"]
+                    h_curr = torch.from_numpy(prediction["pooled_emb"]).reshape(1, -1)
+                    p_val = prediction["progress"]
+                    dp_val = prediction["delta_progress"] or 0.0
+                else:
+                    action_chunk, h_curr = policy.predict_chunk_and_feature(images, instruction, seed=42 + chunk_idx)
+                    with torch.no_grad():
+                        p_out = head(h_curr.to(device), h_prev=h_prev.to(device) if h_prev is not None else None)
+                        p_val = float(p_out["progress"][0].item())
+                        dp_val = float(p_out["delta_progress"][0].item()) if "delta_progress" in p_out else 0.0
                 vla_time_total += time.perf_counter() - t_vla0
 
                 chunk_steps.append(cur_step)
@@ -332,7 +357,7 @@ def main() -> None:
 
             success = bool(task_env.eval_success or task_env.check_success())
             total_steps = int(task_env.take_action_cnt)
-            final_snap = snapshot_env_state(task_env)
+            final_snap = snapshot_env_state(task_env, scene_objects)
             final_snap["head_rgb"] = full_video_frames[-1].copy()
             chunk_snapshots.append(final_snap)
             task_env.close_env(clear_cache=True)
@@ -451,7 +476,6 @@ def main() -> None:
         )
 
         collected += 1
-        now_seed += 1
 
     # Aggregate summary
     n_tot = len(episode_metas)
@@ -467,6 +491,7 @@ def main() -> None:
         "exec_steps": int(args.exec_steps),
         "video_fps": int(args.video_fps),
         "num_episodes": n_tot,
+        "cohort_summary": str(args.cohort_summary.resolve()) if args.cohort_summary else None,
         "num_success": n_suc,
         "num_fail": n_fail,
         "success_rate": round(n_suc / max(n_tot, 1), 4),

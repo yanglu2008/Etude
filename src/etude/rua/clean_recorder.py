@@ -1,6 +1,6 @@
 """Pass 2 Clean Contiguous Recorder, Data Integrity Hard Gate, and Rescue Preview Video Renderer.
 
-Replays ONLY the pruned clean action stack from root snapshot `S_0` using cached 250 Hz cuRobo
+Replays the pruned clean action stack from a freshly reconstructed takeover state using cached 250 Hz cuRobo
 joint trajectories (`need_plan=False`, `save_data=True`, `save_freq=15`), capturing 3-camera RGB
 and 14-D PD `drive_target` vectors in-memory (matching official RoboTwin `collect_data.py` Pass 2
 and `VLAct` LeRobot v2.1 temporal alignment).
@@ -18,7 +18,7 @@ import imageio.v2 as imageio
 import numpy as np
 import torch
 
-from .sim_harness import PrivilegedSimHarness, build_primitive_action, restore_snapshot
+from .sim_harness import PrivilegedSimHarness, build_primitive_action
 
 
 def _get_robot_arm_joint_limits(task_env: Any) -> Tuple[np.ndarray, np.ndarray]:
@@ -45,15 +45,15 @@ def record_clean_pass(
     save_traj_path: Optional[Path] = None,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run Pass 2 contiguous clean replay from `S_0` with `save_freq=15` and run hard verification gates."""
+    """Record Pass 2 from the reconstructed takeover state and apply the integrity gate."""
     if harness.task_env is None or not harness.checkpoints:
         return {"ok": False, "error": "No active episode loaded."}
     if not harness.clean_stack:
         return {"ok": False, "error": "Clean action stack is empty; nothing to record."}
 
     t0 = time.perf_counter()
+    fresh_reset_sec = harness.fresh_reset_to_t_start()
     env = harness.task_env
-    s0 = harness.checkpoints[0]
 
     # Assemble contiguous cached cuRobo paths from pruned clean_stack ONLY
     all_left: List[Any] = []
@@ -117,8 +117,8 @@ def record_clean_pass(
         consumed_ok = (env.left_cnt == len(all_left)) and (env.right_cnt == len(all_right))
         return h_frames, l_frames, r_frames, j_vecs, err, p_ok, c_ok, consumed_ok
 
-    # 1. Fast path: restore root state S_0 via PhysxCpuSystem.unpack() and replay cached joint paths
-    rb_ms = restore_snapshot(env, s0, force_explicit=harness.use_explicit_fallback)
+    # Replay from the original rollout in a new scene. This avoids certifying paths
+    # that only succeed with a contact history left by exploration.
     (
         head_frames,
         left_frames,
@@ -129,27 +129,6 @@ def record_clean_pass(
         pass2_check_success,
         paths_consumed_ok,
     ) = _execute_pass2_once()
-
-    # 2. Deterministic fresh-scene fallback: if `unpack(S_0)` suffered PhysX internal contact-cache
-    #    warm-start drift (`plan_success=True` yet `check_success=False`), perform a clean deterministic
-    #    `setup_demo(seed) + silent_replay(t_start)` (verified 0.0000 mm determinism) and replay cached paths.
-    #    Hard gate remains strictly unchanged (`pass2_plan_success and pass2_check_success and integrity_passed`).
-    used_fresh_reset_fallback = False
-    fresh_reset_sec = 0.0
-    if pass2_plan_success and (not pass2_check_success):
-        used_fresh_reset_fallback = True
-        fresh_reset_sec = harness.fresh_reset_to_t_start()
-        env = harness.task_env
-        (
-            head_frames,
-            left_frames,
-            right_frames,
-            joint_vectors,
-            replay_error,
-            pass2_plan_success,
-            pass2_check_success,
-            paths_consumed_ok,
-        ) = _execute_pass2_once()
 
     # 4. Build VLAct-aligned observation.state & action tensors
     num_frames = len(joint_vectors)
@@ -235,8 +214,8 @@ def record_clean_pass(
         "num_frames": num_frames,
         "clean_steps": len(harness.clean_stack),
         "clean_tool_trace": harness.get_clean_tool_trace(),
-        "s0_restore_ms": round(rb_ms, 3),
-        "used_fresh_reset_fallback": used_fresh_reset_fallback,
+        "replay_mode": "fresh_scene",
+        "used_fresh_reset_fallback": False,
         "fresh_reset_sec": round(fresh_reset_sec, 3),
         "record_sec": round(time.perf_counter() - t0, 3),
         "saved_traj_path": saved_traj_str,

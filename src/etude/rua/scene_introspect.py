@@ -7,39 +7,12 @@ semantic descriptions, physical contacts (by entity identity), and provides exac
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import transforms3d as t3d
 
-
-_EXCLUDED_ATTR_NAMES = frozenset(
-    {
-        "wall",
-        "table",
-        "robot",
-        "scene",
-        "cameras",
-        "viewer",
-        "engine",
-        "renderer",
-        "cluttered_objs",
-        "cluttered_obj",
-        "last_actor",
-    }
-)
-_EXCLUDED_ENTITY_NAMES = frozenset({"", "wall", "table", "ground"})
-
-
-@dataclass
-class DiscoveredObject:
-    object_id: str
-    attr_path: str
-    model_name: str
-    actor_type: str  # "Actor" | "ArticulationActor" | "Entity"
-    wrapper: Any
-    entity_ids: Tuple[int, ...]  # id(sapien.Entity) for identity-safe contact checks
+from etude.sim.scene_objects import DiscoveredObject, discover_scene_objects
 
 
 def _quat_wxyz_to_mat(q: Sequence[float]) -> np.ndarray:
@@ -59,126 +32,28 @@ def _pose_to_list(pose: Any) -> List[float]:
     return [round(float(v), 5) for v in vals]
 
 
-def _get_robot_entity_ids(task_env: Any) -> set[int]:
-    ids: set[int] = set()
-    robot = getattr(task_env, "robot", None)
-    if robot is None:
-        return ids
-    for attr in ("left_entity", "right_entity", "_entity"):
-        art = getattr(robot, attr, None)
-        if art is not None:
-            ids.add(id(art))
-            if hasattr(art, "get_links"):
-                for lk in art.get_links():
-                    ids.add(id(lk))
-                    ent = getattr(lk, "entity", None)
-                    if ent is not None:
-                        ids.add(id(ent))
-    return ids
-
-
-def _entity_ids_for_wrapper(wrapper: Any, actor_type: str) -> Tuple[int, ...]:
-    if actor_type == "ArticulationActor":
-        ids = [id(wrapper.actor)]
-        if hasattr(wrapper.actor, "get_links"):
-            for lk in wrapper.actor.get_links():
-                ids.append(id(lk))
-                ent = getattr(lk, "entity", None)
-                if ent is not None:
-                    ids.append(id(ent))
-        return tuple(dict.fromkeys(ids))
-    if actor_type == "Actor":
-        return (id(wrapper.actor),)
-    return (id(wrapper),)
-
-
-def discover_scene_objects(task_env: Any) -> Dict[str, DiscoveredObject]:
-    """Dynamically discover all task objects from `vars(task_env)` with zero task hardcoding."""
-    from envs.utils.actor_utils import Actor, ArticulationActor
-    import sapien
-
-    robot_ids = _get_robot_entity_ids(task_env)
-    seen_underlying: set[int] = set()
-    found: Dict[str, DiscoveredObject] = {}
-
-    def _register(attr_path: str, obj: Any) -> None:
-        if isinstance(obj, ArticulationActor):
-            actor_type = "ArticulationActor"
-            underlying = obj.actor
-        elif isinstance(obj, Actor):
-            actor_type = "Actor"
-            underlying = obj.actor
-        else:
-            return
-
-        uid = id(underlying)
-        if uid in seen_underlying or uid in robot_ids:
-            return
-        model_name = str(obj.get_name()) if hasattr(obj, "get_name") else ""
-        if model_name.lower() in ("wall", "table", "ground"):
-            return
-
-        seen_underlying.add(uid)
-        ent_ids = _entity_ids_for_wrapper(obj, actor_type)
-        obj_id = attr_path
-        if obj_id in found:
-            idx = 2
-            while f"{obj_id}_{idx}" in found:
-                idx += 1
-            obj_id = f"{obj_id}_{idx}"
-        found[obj_id] = DiscoveredObject(
-            object_id=obj_id,
-            attr_path=attr_path,
-            model_name=model_name,
-            actor_type=actor_type,
-            wrapper=obj,
-            entity_ids=ent_ids,
-        )
-
-    # Depth-2 inspection of vars(task_env): direct attributes, list/tuple elements, dict values
-    for attr_name, val in vars(task_env).items():
-        if attr_name.startswith("_") or attr_name in _EXCLUDED_ATTR_NAMES:
-            continue
-        if isinstance(val, (Actor, ArticulationActor)):
-            _register(attr_name, val)
-        elif isinstance(val, (list, tuple)):
-            for i, item in enumerate(val):
-                if isinstance(item, (Actor, ArticulationActor)):
-                    _register(f"{attr_name}[{i}]", item)
-        elif isinstance(val, dict):
-            for k, item in val.items():
-                if isinstance(item, (Actor, ArticulationActor)):
-                    _register(f"{attr_name}[{k}]", item)
-
-    # Fallback: raw sapien.Entity objects not wrapped in Actor (e.g. create_sphere)
-    scene = getattr(task_env, "scene", None)
-    if scene is not None and hasattr(scene, "get_all_actors"):
-        for ent in scene.get_all_actors():
-            uid = id(ent)
-            if uid in seen_underlying or uid in robot_ids:
-                continue
-            ename = str(ent.get_name()) if hasattr(ent, "get_name") else ""
-            if ename.lower() in _EXCLUDED_ENTITY_NAMES:
-                continue
-            if not isinstance(ent, sapien.Entity):
-                continue
-            seen_underlying.add(uid)
-            obj_id = ename
-            if obj_id in found:
-                idx = 2
-                while f"{obj_id}_{idx}" in found:
-                    idx += 1
-                obj_id = f"{obj_id}_{idx}"
-            found[obj_id] = DiscoveredObject(
-                object_id=obj_id,
-                attr_path=f"scene:{ename}",
-                model_name=ename,
-                actor_type="Entity",
-                wrapper=ent,
-                entity_ids=(uid,),
-            )
-
-    return found
+def resolve_placement_target(objects: Dict[str, DiscoveredObject], args: Dict[str, Any]) -> List[float]:
+    """Resolve the world pose of a named destination point, or accept an explicit pose."""
+    raw_pose = args.get("target_pose")
+    if raw_pose is not None:
+        pose = [float(v) for v in raw_pose]
+        if len(pose) == 3:
+            pose += [1.0, 0.0, 0.0, 0.0]
+    else:
+        object_id = args.get("target_object_id")
+        if object_id not in objects or args.get("target_functional_point_id") is None:
+            raise ValueError("Supply target_pose or a valid target_object_id with target_functional_point_id")
+        index = int(args["target_functional_point_id"])
+        wrapper = objects[object_id].wrapper
+        if index < 0 or not hasattr(wrapper, "get_functional_point"):
+            raise ValueError(f"Invalid destination functional point {index} on {object_id}")
+        point = wrapper.get_functional_point(index, "list")
+        if point is None:
+            raise ValueError(f"No destination functional point {index} on {object_id}")
+        pose = [float(v) for v in point]
+    if len(pose) != 7 or not np.isfinite(pose).all():
+        raise ValueError("Placement target must contain finite xyz and wxyz orientation")
+    return pose
 
 
 def capture_initial_object_refs(objects: Dict[str, DiscoveredObject]) -> Dict[str, Dict[str, Any]]:
@@ -255,6 +130,33 @@ def _compute_world_bbox(obj: DiscoveredObject) -> Optional[Dict[str, Any]]:
         "min": [round(float(v), 4) for v in obb["aabb_min"]],
         "max": [round(float(v), 4) for v in obb["aabb_max"]],
         "size": [round(float(v), 4) for v in obb["aabb_size"]],
+    }
+
+
+def _tabletop_bounds(task_env: Any) -> Optional[Dict[str, Any]]:
+    """Read the tabletop collision box from the live simulator support geometry."""
+    from sapien.physx import PhysxCollisionShapeBox
+
+    table = getattr(task_env, "table", None)
+    if table is None:
+        return None
+    table = getattr(table, "actor", table)
+    boxes = [
+        shape for component in table.get_components()
+        for shape in getattr(component, "collision_shapes", ())
+        if isinstance(shape, PhysxCollisionShapeBox)
+    ]
+    if not boxes:
+        return None
+    top = max(boxes, key=lambda shape: float(np.prod(shape.half_size[:2])))
+    pose = table.get_pose() * top.local_pose
+    extent = np.abs(_quat_wxyz_to_mat(pose.q)) @ np.asarray(top.half_size)
+    low = pose.p - extent
+    high = pose.p + extent
+    return {
+        "min_xy": [round(float(v), 4) for v in low[:2]],
+        "max_xy": [round(float(v), 4) for v in high[:2]],
+        "surface_z": round(float(high[2]), 4),
     }
 
 
@@ -674,10 +576,13 @@ def get_scene_state_summary(
         if obj.actor_type == "ArticulationActor":
             entry["qpos"] = [round(float(v), 4) for v in obj.wrapper.get_qpos()]
             entry["qlimits"] = [[round(float(x), 4) for x in lim] for lim in obj.wrapper.get_qlimits()]
+        if obj.solid_color_rgb is not None:
+            entry["solid_color_rgb"] = list(obj.solid_color_rgb)
         obj_summaries[oid] = entry
 
-    table_z = round(0.74 + float(getattr(task_env, "table_z_bias", 0.0)), 4)
-    return {
+    tabletop = _tabletop_bounds(task_env)
+    table_z = tabletop["surface_z"] if tabletop else round(0.74 + float(getattr(task_env, "table_z_bias", 0.0)), 4)
+    summary = {
         "task_name": str(getattr(task_env, "task_name", "")),
         "table_surface_z": table_z,
         "check_success": bool(task_env.check_success()),
@@ -701,6 +606,13 @@ def get_scene_state_summary(
         "objects": obj_summaries,
         "active_contacts": contact_pairs,
     }
+    if tabletop:
+        summary["tabletop_bounds"] = tabletop
+    for arm in ("left", "right"):
+        base = getattr(getattr(robot, f"{arm}_planner", None), "robot_origion_pose", None)
+        if base is not None:
+            summary["robot"][arm]["base_xyz"] = [round(float(v), 4) for v in base.p]
+    return summary
 
 
 def get_object_details(
@@ -757,6 +669,8 @@ def get_object_details(
         details["qpos"] = [round(float(v), 4) for v in wrapper.get_qpos()]
         details["qlimits"] = [[round(float(x), 4) for x in lim] for lim in wrapper.get_qlimits()]
         details["links"] = sorted(wrapper.link_dict.keys())
+    if obj.solid_color_rgb is not None:
+        details["solid_color_rgb"] = list(obj.solid_color_rgb)
     return details
 
 
@@ -824,14 +738,26 @@ def compute_geometry(
                 return {"error": f"Unknown object_id '{oid}'."}
             from envs.utils import ArmTag
 
-            arm = ArmTag(str(params["arm"]))
-            target_pose = [float(v) for v in params["target_pose"]]
+            arm_name = str(params["arm"])
+            if arm_name not in ("left", "right"):
+                return {"error": "arm must be left or right"}
+            arm = ArmTag(arm_name)
+            contacts, _ = _extract_contacts_by_identity(task_env, objects)
+            if not contacts[oid][f"{arm_name}_gripper"]:
+                return {
+                    "error": "Placement preview requires the live transform between the selected gripper and the object. No gripper contact is present.",
+                    "requires_held_object": True,
+                    "object_id": oid,
+                    "arm": arm_name,
+                    "reachable": False,
+                }
+            target_pose = resolve_placement_target(objects, params)
             fp_id = params.get("functional_point_id", None)
             if fp_id is not None:
                 fp_id = int(fp_id)
-            constrain = str(params.get("constrain", "align"))
+            constrain = str(params.get("constrain", "auto"))
             pre_dis = float(params.get("pre_dis", 0.0))
-            pre_dis_axis = params.get("pre_dis_axis", "fp")
+            pre_dis_axis = params.get("pre_dis_axis", "fp" if fp_id is not None else "grasp")
             ee_pose = task_env.get_place_pose(
                 objects[oid].wrapper,
                 arm_tag=arm,
@@ -846,6 +772,7 @@ def compute_geometry(
             reachable = bool(isinstance(plan_res, dict) and plan_res.get("status") == "Success")
             return {
                 "ee_pose_xyz_wxyz": [round(float(v), 5) for v in ee_pose],
+                "object_target_pose_xyz_wxyz": target_pose,
                 "reachable": reachable,
             }
 

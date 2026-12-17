@@ -1,8 +1,8 @@
-"""Task-Agnostic Privileged Simulator Harness with Millisecond Snapshot Rollback & Atomic Primitives.
+"""Task-agnostic privileged simulator harness for atomic recovery primitives.
 
-Eliminates RoboTwin's 3 non-atomic execution traps (sticky `plan_success=False`, mid-primitive partial
-execution in `grasp_actor`/`place_actor`, and dual-arm partial execution) via automatic checkpoint
-rollback, while maintaining a pruned clean action stack + cached cuRobo joint trajectories for Pass 2.
+Discard failed motion paths and rebuild the clean prefix in a fresh physics scene
+when a failed or reverted action has advanced the simulator. Keep native cuRobo
+paths for the independent Pass 2 recording.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,7 @@ from .scene_introspect import (
     discover_scene_objects,
     get_object_details,
     get_scene_state_summary,
+    resolve_placement_target,
 )
 
 
@@ -222,6 +224,21 @@ def build_primitive_action(
         pre_grasp_dis = float(args.get("pre_grasp_dis", 0.06))
         grasp_dis = float(args.get("grasp_dis", 0.0))
         gripper_pos = float(args.get("gripper_pos", 0.0))
+        pre_grasp_pose = args.get("pre_grasp_pose_xyz_wxyz")
+        grasp_pose = args.get("grasp_pose_xyz_wxyz")
+        if pre_grasp_pose is not None or grasp_pose is not None:
+            if not all(
+                isinstance(pose, list) and len(pose) == 7 and np.isfinite(np.asarray(pose, dtype=float)).all()
+                for pose in (pre_grasp_pose, grasp_pose)
+            ):
+                return None, "An explicit grasp requires both finite 7-D world poses from the geometry candidate."
+            actions = [
+                *task_env.open_gripper(arm_tag=arm, pos=1.0)[1],
+                *task_env.move_to_pose(arm_tag=arm, target_pose=[float(v) for v in pre_grasp_pose])[1],
+                *task_env.move_to_pose(arm_tag=arm, target_pose=[float(v) for v in grasp_pose])[1],
+                *task_env.close_gripper(arm_tag=arm, pos=gripper_pos)[1],
+            ]
+            return (arm, actions), None
         cp_id = args.get("contact_point_id", None)
         if cp_id is not None:
             cp_id = [int(x) for x in cp_id] if isinstance(cp_id, list) else int(cp_id)
@@ -239,11 +256,10 @@ def build_primitive_action(
         oid = str(args["object_id"])
         if oid not in objects:
             return None, f"Unknown object_id '{oid}'. Valid: {sorted(objects.keys())}"
-        target_pose = [float(v) for v in args["target_pose"]]
-        if len(target_pose) == 3:
-            target_pose = target_pose + [1.0, 0.0, 0.0, 0.0]
-        if len(target_pose) != 7:
-            return None, f"target_pose must have length 3 or 7, got {len(target_pose)}"
+        try:
+            target_pose = resolve_placement_target(objects, args)
+        except (TypeError, ValueError) as exc:
+            return None, str(exc)
         fp_id = args.get("functional_point_id", None)
         if fp_id is not None:
             fp_id = int(fp_id)
@@ -306,6 +322,58 @@ def build_primitive_action(
         return act_tuple, None
 
     return None, f"Unsupported primitive tool '{tool_name}'."
+
+
+@contextmanager
+def _observe_plan_path(robot: Any, arm: str, failures: List[Dict[str, Any]]):
+    """Capture RoboTwin's failed move and cuRobo status when the local planner exposes it."""
+    method = f"{arm}_plan_path"
+    original = getattr(robot, method, None)
+    if original is None:
+        yield
+        return
+    planner = getattr(robot, f"{arm}_planner", None)
+    motion_gen = getattr(planner, "motion_gen", None)
+    plan_single = getattr(motion_gen, "plan_single", None)
+    solver_status = None
+
+    def observe_solver(*args: Any, **kwargs: Any):
+        nonlocal solver_status
+        result = plan_single(*args, **kwargs)
+        status = getattr(result, "status", None)
+        solver_status = getattr(status, "name", None) or (str(status) if status is not None else None)
+        return result
+
+    move_index = 0
+
+    def observe_plan(target_pose: Any, *args: Any, **kwargs: Any):
+        nonlocal solver_status, move_index
+        solver_status = None
+        move_index += 1
+        result = original(target_pose, *args, **kwargs)
+        status = result.get("status") if isinstance(result, dict) else None
+        if status != "Success":
+            xyz = target_pose.p if hasattr(target_pose, "p") else target_pose[:3]
+            failure = {"move_index": move_index, "target_xyz": [round(float(v), 4) for v in xyz]}
+            if status is not None:
+                failure["planner_status"] = str(status)
+            if solver_status is not None:
+                failure["solver_status"] = solver_status
+            base = getattr(planner, "robot_origion_pose", None)
+            if base is not None:
+                failure["base_horizontal_distance_m"] = round(float(np.linalg.norm(np.asarray(xyz)[:2] - base.p[:2])), 4)
+            failures.append(failure)
+        return result
+
+    try:
+        setattr(robot, method, observe_plan)
+        if plan_single is not None:
+            motion_gen.plan_single = observe_solver
+        yield
+    finally:
+        setattr(robot, method, original)
+        if plan_single is not None:
+            motion_gen.plan_single = plan_single
 
 
 _CUROBO_CACHE_PATCHED = False
@@ -566,8 +634,41 @@ class PrivilegedSimHarness:
         self.task_env.eval_success = False
         return time.perf_counter() - t0
 
+    def _restore_clean_prefix(self, depth: int) -> float:
+        """Rebuild the branch from native cached paths in a fresh contact scene."""
+        started = time.perf_counter()
+        prefix = self.clean_stack[:depth]
+        self.fresh_reset_to_t_start()
+        env = self.task_env
+        env.need_plan = False
+        env.save_data = False
+        env.left_joint_path = [deepcopy(path) for entry in prefix for path in entry.cached_left_paths]
+        env.right_joint_path = [deepcopy(path) for entry in prefix for path in entry.cached_right_paths]
+        env.left_cnt = env.right_cnt = 0
+        checkpoints = [capture_snapshot(env)]
+        try:
+            for entry in prefix:
+                action, error = build_primitive_action(env, self.objects, entry.tool_name, entry.args)
+                if error or action is None or not env.move(action) or not env.plan_success:
+                    raise RuntimeError(f"Cannot reconstruct clean checkpoint {entry.step_idx}: {error or entry.tool_name}")
+                checkpoints.append(capture_snapshot(env))
+            if env.left_cnt != len(env.left_joint_path) or env.right_cnt != len(env.right_joint_path):
+                raise RuntimeError("Clean checkpoint did not consume all cached planner paths")
+        finally:
+            env.need_plan = True
+        for entry, snapshot in zip(prefix, checkpoints[1:]):
+            entry.snapshot_after = snapshot
+        self.clean_stack = prefix
+        self.checkpoints = checkpoints
+        return (time.perf_counter() - started) * 1000.0
+
     def compute_geometry(self, op: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Run read-only geometry/IK queries with the EXACT same static-obstacle world used by `exec_primitive`."""
+        """Run read-only geometry and IK in the same planner world as tool execution."""
+        if self.task_env is not None and op == "align_ee_for_object_target":
+            try:
+                params = {**params, "target_pose": resolve_placement_target(self.objects, params)}
+            except (TypeError, ValueError) as exc:
+                return {"error": str(exc)}
         synced_arm: Optional[str] = None
         if self.task_env is not None and op in (
             "propose_obb_grasps",
@@ -586,6 +687,7 @@ class PrivilegedSimHarness:
             if (
                 synced_arm is not None
                 and isinstance(res, dict)
+                and "error" not in res
                 and (
                     (op == "propose_obb_grasps" and int(res.get("num_feasible", 0)) == 0)
                     or (op == "align_ee_for_object_target" and not bool(res.get("reachable", False)))
@@ -780,9 +882,13 @@ class PrivilegedSimHarness:
         """Atomically execute a native RoboTwin primitive with static obstacle awareness; auto-rollback on ANY failure."""
         if self.task_env is None:
             return {"ok": False, "error": "No active episode loaded."}
+        if tool_name == "place_object":
+            try:
+                args = {**args, "target_pose": resolve_placement_target(self.objects, args)}
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error": str(exc), "stack_depth": len(self.clean_stack)}
 
         t0 = time.perf_counter()
-        s_prev = capture_snapshot(self.task_env, include_explicit_fallback=True)
         left_len_before = len(self.task_env.left_joint_path)
         right_len_before = len(self.task_env.right_joint_path)
 
@@ -799,46 +905,80 @@ class PrivilegedSimHarness:
 
         err_msg: Optional[str] = None
         ok = False
+        stepped_physics = False
+        diagnostics: List[Dict[str, Any]] = []
+
+        def recover_failed_attempt() -> float:
+            if stepped_physics:
+                return self._restore_clean_prefix(len(self.clean_stack))
+            started = time.perf_counter()
+            self.task_env.left_joint_path = self.task_env.left_joint_path[:left_len_before]
+            self.task_env.right_joint_path = self.task_env.right_joint_path[:right_len_before]
+            self.task_env.plan_success = True
+            return (time.perf_counter() - started) * 1000.0
+
         try:
             def _attempt_once() -> Tuple[bool, Optional[str]]:
-                act_tuple, build_err = build_primitive_action(self.task_env, self.objects, tool_name, args)
+                nonlocal stepped_physics
+                stepped_physics = False
+                obstacle_mode = "table_only" if used_obstacle_fallback or not injected_obstacles else "static_fixtures"
+                attempt: Dict[str, Any] = {"obstacle_mode": obstacle_mode}
+                diagnostics.append(attempt)
+                try:
+                    act_tuple, build_err = build_primitive_action(self.task_env, self.objects, tool_name, args)
+                except AssertionError as exc:
+                    if tool_name != "grasp_object" or "target_pose cannot be None" not in str(exc):
+                        raise
+                    attempt["stage"] = "resolve_grasp_pose"
+                    return False, "RoboTwin did not produce a grasp pose for the requested contact points."
                 if build_err is not None:
+                    attempt["stage"] = "tool_parameters"
                     return False, build_err
-                if act_tuple is None or act_tuple[0] is None or len(act_tuple[1]) == 0:
-                    return False, f"{tool_name} returned no feasible actions (e.g. no reachable contact/target pose)."
+                if act_tuple is None or act_tuple[0] is None or not act_tuple[1]:
+                    attempt["stage"] = "build_native_actions"
+                    return False, f"{tool_name} returned no native actions."
                 for sub_act in act_tuple[1]:
                     if sub_act.action == "move" and sub_act.target_pose is None:
-                        return False, f"{tool_name} produced None target_pose (IK/contact pose unreachable)."
-                sub_targets = [
-                    [round(float(v), 4) for v in sub_act.target_pose[:3]]
-                    for sub_act in act_tuple[1]
-                    if sub_act.action == "move" and sub_act.target_pose is not None
-                ]
-                res = self.task_env.move(act_tuple)
+                        attempt["stage"] = "resolve_target_pose"
+                        return False, f"{tool_name} did not produce a target pose."
+                failures: List[Dict[str, Any]] = []
+                take_dense_action = self.task_env.take_dense_action
+
+                def observe_dense_action(*args: Any, **kwargs: Any):
+                    nonlocal stepped_physics
+                    stepped_physics = True
+                    return take_dense_action(*args, **kwargs)
+
+                self.task_env.take_dense_action = observe_dense_action
+                try:
+                    with _observe_plan_path(self.task_env.robot, arm_str, failures):
+                        res = self.task_env.move(act_tuple)
+                finally:
+                    self.task_env.take_dense_action = take_dense_action
                 if res and self.task_env.plan_success:
+                    if tool_name == "grasp_object" and args.get("grasp_pose_xyz_wxyz") is not None:
+                        contacts, _ = _extract_contacts_by_identity(self.task_env, self.objects)
+                        if not contacts[str(args["object_id"])][f"{arm_str}_gripper"]:
+                            attempt["stage"] = "verify_grasp_contact"
+                            return False, "The close completed with no contact between the requested object and gripper."
                     return True, None
-                tbl_z = round(0.74 + float(getattr(self.task_env, "table_z_bias", 0.0)), 4)
-                return (
-                    False,
-                    f"{tool_name} motion planning failed (plan_success={self.task_env.plan_success}, "
-                    f"computed_ee_targets_xyz={sub_targets}, table_surface_z={tbl_z}, "
-                    f"active_obstacles={injected_obstacles}).",
-                )
+                attempt["stage"] = "plan_path" if failures else "execute_native_actions"
+                attempt["failed_moves"] = failures
+                return False, f"{tool_name} did not complete ({attempt['stage']})."
 
             ok, err_msg = _attempt_once()
 
-            # Symmetric coarse-AABB fallback: if any motion primitive failed while extra static fixture
-            # cuboids were injected, cleanly rollback to S_prev and retry with table-only world config
+            # Retry once in the table-only planner world if fixture proxies were injected.
             if (
                 (not ok)
                 and injected_obstacles
+                and diagnostics[-1].get("stage") in (
+                    "resolve_grasp_pose", "resolve_target_pose", "plan_path", "execute_native_actions",
+                )
                 and tool_name in ("grasp_object", "place_object", "move_to_pose", "move_by_displacement")
                 and arm_str in ("left", "right")
             ):
-                restore_snapshot(self.task_env, s_prev, force_explicit=self.use_explicit_fallback)
-                self.task_env.left_joint_path = self.task_env.left_joint_path[:left_len_before]
-                self.task_env.right_joint_path = self.task_env.right_joint_path[:right_len_before]
-                self.task_env.plan_success = True
+                recover_failed_attempt()
                 self._sync_curobo_obstacles(arm_str, set(), table_only=True)
                 used_obstacle_fallback = True
                 ok, err_msg = _attempt_once()
@@ -852,11 +992,7 @@ class PrivilegedSimHarness:
         elapsed = time.perf_counter() - t0
 
         if not ok:
-            # Strict atomic rollback: restore scene to S_prev and wipe partial joint paths
-            rb_ms = restore_snapshot(self.task_env, s_prev, force_explicit=self.use_explicit_fallback)
-            self.task_env.left_joint_path = self.task_env.left_joint_path[:left_len_before]
-            self.task_env.right_joint_path = self.task_env.right_joint_path[:right_len_before]
-            self.task_env.plan_success = True
+            rb_ms = recover_failed_attempt()
             state = self.get_scene_state(include_image=True)
             return {
                 "ok": False,
@@ -866,6 +1002,7 @@ class PrivilegedSimHarness:
                 "injected_obstacles": injected_obstacles,
                 "obstacle_fallback": used_obstacle_fallback,
                 "error": err_msg or "Unknown planning failure.",
+                "planning_failure": diagnostics,
                 **state,
             }
 
@@ -888,6 +1025,9 @@ class PrivilegedSimHarness:
         self.checkpoints.append(s_after)
 
         state = self.get_scene_state(include_image=True)
+        if tool_name == "grasp_object":
+            selected_object = state["scene_state"]["objects"][str(args["object_id"])]
+            state["grasp_contact"] = selected_object["contacts"][f"{arm_str}_gripper"]
         return {
             "ok": True,
             "rolled_back": False,
@@ -900,7 +1040,7 @@ class PrivilegedSimHarness:
         }
 
     def rollback(self, to_step: int) -> Dict[str, Any]:
-        """Millisecond rollback to checkpoint `to_step` (0 = root S_0) and prune clean action stack."""
+        """Prune the branch and replay the surviving prefix from the takeover state."""
         if self.task_env is None or not self.checkpoints:
             return {"ok": False, "error": "No active episode checkpoints."}
 
@@ -912,19 +1052,7 @@ class PrivilegedSimHarness:
                 "error": f"Invalid to_step={target}. Valid checkpoint range: [0, {len(self.checkpoints) - 1}].",
             }
 
-        rb_ms = restore_snapshot(self.task_env, self.checkpoints[target], force_explicit=self.use_explicit_fallback)
-        self.checkpoints = self.checkpoints[: target + 1]
-        self.clean_stack = self.clean_stack[:target]
-
-        # Rebuild env joint path buffers strictly from surviving clean_stack
-        self.task_env.left_joint_path = []
-        self.task_env.right_joint_path = []
-        for entry in self.clean_stack:
-            self.task_env.left_joint_path.extend(deepcopy(entry.cached_left_paths))
-            self.task_env.right_joint_path.extend(deepcopy(entry.cached_right_paths))
-        self.task_env.left_cnt = 0
-        self.task_env.right_cnt = 0
-        self.task_env.plan_success = True
+        rb_ms = self._restore_clean_prefix(target) if target != prev_depth else 0.0
 
         state = self.get_scene_state(include_image=True)
         return {

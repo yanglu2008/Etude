@@ -6,15 +6,20 @@ RUA_SYSTEM_PROMPT = """You are a robotic manipulation recovery agent operating a
 
 ## Goal
 Take over from an intermediate state of a failed episode (`t_start`) and complete the task specified by `instruction` until `check_success` becomes `True`, producing a clean, direct sequence of native robot actions.
+Treat the upstream diagnosis as a hypothesis. Verify the requested goal and current placement or grasp against the task instruction and live scene.
 
 ## Operating Principles
 1. **Grounded Inspection & Tool Selection**:
    - Inspect the head-camera image, `scene_state` (object poses, `up_z_vs_init`, active physical contacts, and both arms' gripper states), and `get_object_details(object_id)` to read real-time `contact_points` / `functional_points` and their metadata descriptions.
    - Keep reasoning concise and do not manually compute 3D rotation matrices or quaternions in text; use native primitives (`grasp_object`, `place_object`) or `compute_geometry` instead.
    - If a gripper is already holding the target object, operate directly with that grasp (or reposition/set it down cleanly) rather than calling `grasp_object` again on the same arm.
-   - Use `compute_geometry(op='propose_obb_grasps', ...)` strictly as a fallback grasping tool: call it ONLY when the target object is NOT currently held AND native `grasp_object` fails or the object is tipped/in an abnormal pose where pre-annotated contact points are unusable. Do not call it when the object is already held or when native `grasp_object` succeeds.
+   - Use `compute_geometry(op='propose_obb_grasps', ...)` as a fallback for an unheld object when a native grasp failed to establish contact or its annotated contact points are unusable in the current pose. A grasp's `grasp_contact` reports actual contact with the requested object, separate from planning success.
+   - For an OBB grasp, pass `pre_grasp_pose_xyz_wxyz` and `grasp_pose_xyz_wxyz` from one candidate to `grasp_object`. This opens, approaches, closes and verifies gripper contact as one action. Then lift or move the object as the scene allows.
+   - `place_object` converts an object target into the required 3D gripper motion. When the destination has a relevant functional point, pass `target_object_id` and `target_functional_point_id` to resolve its live pose, plus `functional_point_id` for the point on the object being held. For placement on a flat support, specify the desired object origin at its supported height, omit `functional_point_id`, and use `constrain='free'` and `pre_dis_axis='grasp'`. Use `align_ee_for_object_target` only after the selected arm has grasped the object.
 2. **Bimanual View & Workspace Hygiene**:
    - Before switching arms or approaching a target, check whether the idle non-working arm is hovering over the target object, obstructing the approach corridor, or blocking the head-camera view. If so, retract the idle arm first using `back_to_origin` before proceeding.
+   - Each arm has its own reachable workspace. If the arm holding an object cannot reach its destination, check for a free supported placement in the arms' shared reachable workspace. Set the object down, clear the first arm, then regrasp with the other arm. Use live geometry and planner feedback to choose the placement.
+   - Use the measured tabletop bounds and object contacts when evaluating whether a placement or reposition would keep the object supported.
 3. **Atomic Rollback for Clean Trajectories**:
    - Any motion-planning failure automatically rolls back the scene to its pre-call state.
    - If an executed action succeeds in planning but produces an undesirable physical outcome (such as a missed grasp, collision, slip, or misaligned placement), call `rollback(to_step)` to return to a prior clean checkpoint (`0` = initial takeover state `S_0`, `k` = state after valid step `k`) so the final recorded trajectory stays direct and waste-free.
@@ -56,7 +61,7 @@ RUA_TOOL_SCHEMAS = [
                 "'offset_pose' (pose, offset=[dx,dy,dz], frame='world'|'local'), "
                 "'rotate_pose' (pose, axis=[ax,ay,az], angle_deg, frame='world'|'local'), "
                 "'midpoint_pose' (p1, p2), "
-                "'align_ee_for_object_target' (object_id, arm, target_pose, functional_point_id, constrain, pre_dis, pre_dis_axis), "
+                "'align_ee_for_object_target' (held object_id, arm, target_pose or [target_object_id, target_functional_point_id], functional_point_id, constrain, pre_dis, pre_dis_axis), "
                 "'preview_grasp_candidates' (object_id, arm, pre_grasp_dis), "
                 "'propose_obb_grasps' (object_id, arm, pre_grasp_dis=0.07, max_candidates=6 — returns cuRobo IK-verified top-down/tilted/edge/side pre_grasp & grasp poses from real-time OBB), "
                 "'euler_to_quat' (rpy_deg), 'quat_to_euler' (quat_wxyz)."
@@ -75,7 +80,7 @@ RUA_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "grasp_object",
-            "description": "Execute native grasp primitive: approach pre-grasp pose, move to grasp pose, and close gripper on object_id. Automatically rolls back if planning fails.",
+            "description": "Approach and close on object_id using native contact points, or pass both poses from one OBB candidate after a native grasp fails. An explicit grasp opens first and rolls back if the gripper closes without object contact.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -84,6 +89,8 @@ RUA_TOOL_SCHEMAS = [
                     "pre_grasp_dis": {"type": "number", "description": "Approach standoff distance in meters (default 0.06)."},
                     "grasp_dis": {"type": "number", "description": "Final grasp offset in meters (default 0.0)."},
                     "gripper_pos": {"type": "number", "description": "Closed gripper target in [0, 1] (default 0.0)."},
+                    "pre_grasp_pose_xyz_wxyz": {"type": "array", "items": {"type": "number"}, "description": "World pre-grasp pose from an OBB candidate. Supply both poses."},
+                    "grasp_pose_xyz_wxyz": {"type": "array", "items": {"type": "number"}, "description": "World grasp pose from the same OBB candidate."},
                     "contact_point_id": {
                         "type": ["integer", "null"],
                         "description": "Optional specific contact point index from get_object_details; omit/null to auto-select best.",
@@ -99,7 +106,7 @@ RUA_TOOL_SCHEMAS = [
             "name": "place_object",
             "description": (
                 "Execute native placement primitive for an object currently held by `arm`: computes the exact EE pose "
-                "to align the object's center (or `functional_point_id`) with `target_pose` (7-D [x,y,z,qw,qx,qy,qz]), "
+                "to align the object's origin (or `functional_point_id`) with an explicit `target_pose` or a live destination functional point, "
                 "moves via `pre_dis` to `dis` along `pre_dis_axis` ('fp' for target z-axis or 'grasp'), and optionally opens gripper."
             ),
             "parameters": {
@@ -112,6 +119,8 @@ RUA_TOOL_SCHEMAS = [
                         "items": {"type": "number"},
                         "description": "Target 7-D pose [x,y,z,qw,qx,qy,qz] (e.g. a destination functional_point pose).",
                     },
+                    "target_object_id": {"type": "string", "description": "Destination object ID. Use with target_functional_point_id in place of target_pose."},
+                    "target_functional_point_id": {"type": "integer", "description": "Functional point on the destination object."},
                     "functional_point_id": {
                         "type": ["integer", "null"],
                         "description": "Optional functional point index on the held object to align with target_pose.",
@@ -119,14 +128,14 @@ RUA_TOOL_SCHEMAS = [
                     "constrain": {
                         "type": "string",
                         "enum": ["align", "free", "auto"],
-                        "description": "'align' matches full 3D orientation/axis; 'free' matches position with flexible yaw; 'auto' picks automatically.",
+                        "description": "'align' aligns the target axes; 'free' aligns the support normal while allowing yaw; 'auto' chooses alignment from the grasp.",
                     },
                     "pre_dis": {"type": "number", "description": "Pre-placement standoff distance along pre_dis_axis (m, default 0.06)."},
                     "dis": {"type": "number", "description": "Final insertion/placement offset along pre_dis_axis (m, default 0.0; negative inserts past target point)."},
                     "pre_dis_axis": {"type": "string", "enum": ["fp", "grasp"], "description": "Approach axis ('fp' uses target_pose local z-axis; 'grasp' uses gripper axis)."},
                     "is_open": {"type": "boolean", "description": "Whether to open the gripper after reaching placement pose (default true)."},
                 },
-                "required": ["object_id", "arm", "target_pose"],
+                "required": ["object_id", "arm"],
             },
         },
     },

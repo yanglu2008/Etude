@@ -30,6 +30,8 @@ import requests
 import torch
 import yaml
 
+from etude.serving.vlm_http import check_model_response
+
 ETUDE_ROOT = Path(__file__).resolve().parents[3]
 if str(ETUDE_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ETUDE_ROOT / "src"))
@@ -68,6 +70,7 @@ _FORBIDDEN_PATTERNS: List[Tuple[str, str]] = [
     (r"[\[\]]", "contains square brackets []"),
     (r"->|→", "contains arrow -> or →"),
     (r"\(\d+\)", "contains parenthesized numbering (1)/(2)/(3)"),
+    (r"[-+]?\d+(?:\.\d+)?\s*,\s*[-+]?\d+(?:\.\d+)?\s*,\s*[-+]?\d+(?:\.\d+)?", "contains raw coordinates"),
     (r"(?:^|\n)\s*[-*•]\s+", "contains bullet list"),
     (r"(?:^|\s)\d+\.\s+", "contains numbered list"),
     (
@@ -125,8 +128,14 @@ def summarize_clean_tool_trace(clean_tool_trace: List[Dict[str, Any]]) -> str:
             constrain = args.get("constrain", "auto")
             fp_id = args.get("functional_point_id")
             mode = "aligns & seats" if (constrain == "align" or fp_id is not None) else "sets down"
+            pose = args.get("target_pose") or []
+            target = f" at world position ({pose[0]:.3f}, {pose[1]:.3f}, {pose[2]:.3f})" if len(pose) >= 3 else ""
+            target_oid = args.get("target_object_id")
+            if target_oid is not None:
+                target = f" at destination {target_oid} functional point {args.get('target_functional_point_id')}" + target
+            alignment = f" using functional point {fp_id}" if fp_id is not None else " using the object origin"
             rel = "and releases" if is_open else "while holding"
-            parts.append(f"{arm} arm {mode} {oid} {rel}")
+            parts.append(f"{arm} arm {mode} {oid}{target}{alignment} {rel}")
         elif name == "back_to_origin":
             parts.append(f"{arm} arm retracts to home pose")
         elif name == "move_by_displacement":
@@ -169,9 +178,7 @@ def _call_synth_api(
         t0 = time.perf_counter()
         try:
             with requests.post(endpoint, headers=headers, json=payload, timeout=(20, 180), stream=True) as resp:
-                if resp.status_code == 429 or resp.status_code >= 500:
-                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:250]}")
-                resp.raise_for_status()
+                check_model_response(resp)
                 parts: List[str] = []
                 usage: Dict[str, Any] = {}
                 for raw in resp.iter_lines(decode_unicode=True):
@@ -194,7 +201,9 @@ def _call_synth_api(
             return "".join(parts).strip(), usage, time.perf_counter() - t0
         except Exception as exc:
             last_err = exc
-            time.sleep(min(25.0, 2.0 * (2 ** (attempt - 1)) + random.uniform(0.1, 1.2)))
+            wait = max(getattr(exc, "retry_after_s", 0.0), min(25.0, 2.0 * (2 ** (attempt - 1))))
+            if attempt < max_retries:
+                time.sleep(wait + random.uniform(0.1, 1.2))
     raise RuntimeError(f"Think synthesizer API failed after {max_retries} attempts: {last_err}")
 
 
@@ -250,6 +259,8 @@ def synthesize_one_sample(
         f"{diag_block}\n\n"
         f"Verified waste-free corrective actions actually executed ({len(clean_trace)} steps):\n"
         f"{trace_summary}\n\n"
+        "Use the executed placement and functional-point information for the corrective action. "
+        "Mention a support surface only if the evidence establishes it. Never copy numerical coordinates into the thought.\n"
         f"Write the final natural-language `<think>...</think>` now (1–3 smooth sentences, ZERO brackets, ZERO arrows, ZERO numbering, ZERO labels, ZERO tool names)."
     )
 
