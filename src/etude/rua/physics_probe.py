@@ -296,14 +296,9 @@ def probe_episode(
     for arm in ("left", "right"):
         restore_snapshot(env, s0, force_explicit=harness.use_explicit_fallback)
         env.plan_success = True
-        proposal = propose_obb_grasps(
-            task_env=env,
-            objects=harness.objects,
-            object_id=target_oid,
-            arm=arm,
-            pre_grasp_dis=0.07,
-            max_candidates=max_lift_tests_per_arm,
-            check_ik=True,
+        proposal = harness.compute_geometry(
+            "propose_obb_grasps",
+            {"object_id": target_oid, "arm": arm, "pre_grasp_dis": 0.07, "max_candidates": max_lift_tests_per_arm},
         )
         cands = proposal.get("candidates") or []
         tested: List[Dict[str, Any]] = []
@@ -354,14 +349,9 @@ def probe_episode(
         s_retracted = harness.checkpoints[0]  # save state after retracting other arm
         from etude.rua.sim_harness import capture_snapshot
         s_ret = capture_snapshot(env, include_explicit_fallback=True)
-        prop_ret = propose_obb_grasps(
-            task_env=env,
-            objects=harness.objects,
-            object_id=target_oid,
-            arm=arm,
-            pre_grasp_dis=0.07,
-            max_candidates=4,
-            check_ik=True,
+        prop_ret = harness.compute_geometry(
+            "propose_obb_grasps",
+            {"object_id": target_oid, "arm": arm, "pre_grasp_dis": 0.07, "max_candidates": 4},
         )
         lifted_ret = 0
         for cand in (prop_ret.get("candidates") or [])[:4]:
@@ -424,10 +414,13 @@ def main() -> None:
     parser.add_argument("--episodes", type=str, nargs="+", required=True)
     parser.add_argument("--output-json", type=str, required=True)
     parser.add_argument("--max-lift-tests", type=int, default=8)
+    parser.add_argument("--sim-root", type=str, default=None, help="RoboTwin root (auto-detected if omitted).")
     args = parser.parse_args()
 
     etude_root = Path(args.etude_root).resolve()
-    sim_root = etude_root / "simulators" / "RoboTwin" / "simulator"
+    from etude.sim.robotwin_env import resolve_sim_root
+
+    sim_root = resolve_sim_root(etude_root, args.sim_root)
     _bootstrap_robotwin(sim_root)
 
     insp = json.loads(Path(args.inspector_summary).read_text(encoding="utf-8"))

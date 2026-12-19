@@ -35,6 +35,31 @@ def RoboTwinContext(sim_root: Path) -> Iterator[Path]:
         os.chdir(prev_cwd)
 
 
+def resolve_sim_root(etude_root: Optional[Path] = None, explicit: Optional[str] = None) -> Path:
+    """Locate the RoboTwin 2.0 simulator root (directory containing `envs/` and `task_config/`).
+
+    Order: explicit argument, `$ROBOTWIN_ROOT`, `<etude_root>/simulators/RoboTwin/simulator`,
+    `<etude_root>/simulators/RoboTwin`, then a sibling `simulators/RoboTwin` of the workspace.
+    """
+    candidates: List[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    if os.environ.get("ROBOTWIN_ROOT"):
+        candidates.append(Path(os.environ["ROBOTWIN_ROOT"]))
+    if etude_root is not None:
+        root = Path(etude_root).resolve()
+        candidates += [root / "simulators" / "RoboTwin" / "simulator", root / "simulators" / "RoboTwin"]
+        for parent in list(root.parents)[:4]:
+            candidates.append(parent / "simulators" / "RoboTwin")
+    for cand in candidates:
+        if (cand / "envs").is_dir() and (cand / "task_config").is_dir():
+            return cand.resolve()
+    raise FileNotFoundError(
+        "RoboTwin simulator root not found; pass --sim-root or set ROBOTWIN_ROOT. Tried: "
+        + ", ".join(str(c) for c in candidates)
+    )
+
+
 def build_task_args(
     sim_root: Path,
     task_name: str,
