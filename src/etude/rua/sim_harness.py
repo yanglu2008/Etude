@@ -23,15 +23,24 @@ from etude.sim.robotwin_env import build_task_args, capture_head_rgb, create_tas
 from .scene_introspect import (
     DiscoveredObject,
     _aabb_min_distance,
+    _arm_shoulder_xyz,
+    _base_horizontal_distance,
     _compute_world_obb,
     _extract_contacts_by_identity,
     capture_initial_object_refs,
     compute_geometry,
+    compute_safe_place_poses,
     discover_scene_objects,
     get_object_details,
     get_scene_state_summary,
+    grasp_status,
+    gripper_telemetry,
+    native_grasp_plan,
+    plan_pose_sequence,
     resolve_placement_target,
 )
+
+_STEPS_KEY = "_plan_steps"
 
 
 def _encode_jpeg_b64(rgb: np.ndarray, quality: int = 90) -> str:
@@ -203,19 +212,43 @@ def restore_snapshot(task_env: Any, snap: SimSnapshot, force_explicit: bool = Fa
     return (time.perf_counter() - t0) * 1000.0
 
 
+def _actions_from_steps(arm: Any, steps: Sequence[Dict[str, Any]]) -> List[Any]:
+    """Rebuild native RoboTwin actions from a resolved, cached step list (identical in Pass 1 and Pass 2)."""
+    from envs.utils import Action
+
+    actions: List[Any] = []
+    for step in steps:
+        if step["kind"] == "move":
+            kwargs: Dict[str, Any] = {}
+            if step.get("constraint") is not None:
+                kwargs["constraint_pose"] = list(step["constraint"])
+            actions.append(Action(arm, "move", target_pose=[float(v) for v in step["pose"]], **kwargs))
+        else:
+            pos = float(step["pos"])
+            actions.append(Action(arm, "open" if pos >= 0.5 else "close", target_gripper_pos=pos))
+    return actions
+
+
 def build_primitive_action(
     task_env: Any,
     objects: Dict[str, DiscoveredObject],
     tool_name: str,
     args: Dict[str, Any],
 ) -> Tuple[Any, Optional[str]]:
-    """Translate a generic tool call into RoboTwin's native `(ArmTag, list[Action])` tuple."""
+    """Translate a generic tool call into RoboTwin's native `(ArmTag, list[Action])` tuple.
+
+    When the harness has resolved a primitive into explicit steps (`_plan_steps`), the same action
+    structure is rebuilt in every pass, so cached planner paths are consumed one-to-one.
+    """
     from envs.utils import ArmTag
 
     arm_str = str(args.get("arm", "")).lower()
     if arm_str not in ("left", "right"):
         return None, f"Invalid arm '{arm_str}'. Must be 'left' or 'right'."
     arm = ArmTag(arm_str)
+
+    if args.get(_STEPS_KEY):
+        return (arm, _actions_from_steps(arm, args[_STEPS_KEY])), None
 
     if tool_name == "grasp_object":
         oid = str(args["object_id"])
@@ -418,6 +451,10 @@ class PrivilegedSimHarness:
         self.clean_stack: List[CleanActionEntry] = []
         self.use_explicit_fallback: bool = False
         self.snapshot_smoke_metrics: Optional[Dict[str, Any]] = None
+        # Set when the live scene was restored with PhysX unpack (contact caches may differ from a fresh
+        # replay). The next physics-advancing call rebuilds the clean prefix first to keep Pass-2 parity.
+        self._contact_cache_dirty: bool = False
+        self._settled_cache: Optional[Tuple[Any, Dict[str, Any]]] = None
 
     def _ensure_env(self, task_name: str, seed: int) -> float:
         t0 = time.perf_counter()
@@ -487,6 +524,8 @@ class PrivilegedSimHarness:
         s0 = capture_snapshot(self.task_env, include_explicit_fallback=True)
         self.checkpoints = [s0]
         self.clean_stack = []
+        self._contact_cache_dirty = False
+        self._settled_cache = None
 
         state = self.get_scene_state(include_image=True)
         return {
@@ -579,6 +618,8 @@ class PrivilegedSimHarness:
         self.task_env.left_cnt = 0
         self.task_env.right_cnt = 0
         self.task_env.plan_success = True
+        self._contact_cache_dirty = True  # S_0 was restored via unpack; rebuild before stepping physics
+        self._settled_cache = None
 
         self.snapshot_smoke_metrics = {
             "mode_used": mode_used,
@@ -603,6 +644,10 @@ class PrivilegedSimHarness:
         if self.task_env is None:
             return {"error": "No active episode loaded."}
         summary = get_scene_state_summary(self.task_env, self.objects, self.init_refs)
+        settled = self.check_settled_success() if summary.get("check_success") else {"settled_check_success": False}
+        summary["settled_check_success"] = bool(settled.get("settled_check_success", False))
+        if settled.get("settle_diagnostics"):
+            summary["settle_diagnostics"] = settled["settle_diagnostics"]
         out: Dict[str, Any] = {
             "stack_depth": len(self.clean_stack),
             "scene_state": summary,
@@ -611,6 +656,86 @@ class PrivilegedSimHarness:
             rgb = capture_head_rgb(self.task_env)
             out["head_rgb_b64"] = _encode_jpeg_b64(rgb)
         return out
+
+    def _state_key(self) -> Tuple[int, int]:
+        return (len(self.clean_stack), id(self.checkpoints[-1]) if self.checkpoints else 0)
+
+    def check_settled_success(self, settle_steps: int = 60, force: bool = False) -> Dict[str, Any]:
+        """Non-destructive stability check of task success.
+
+        Only runs when the raw `check_success()` is True (or `force`). Steps physics `settle_steps`
+        ticks with all drive targets held, then requires: raw success still True, no closed gripper
+        grasping a task object, and every dynamic task object nearly at rest. The scene is restored with
+        PhysX unpack and flagged so the next physics-advancing call first rebuilds the clean prefix in a
+        fresh scene (drift-free Pass-1/Pass-2 parity).
+        """
+        if self.task_env is None:
+            return {"settled_check_success": False}
+        env = self.task_env
+        raw = bool(env.check_success())
+        if not raw and not force:
+            return {"settled_check_success": False, "raw_check_success": False}
+        key = self._state_key()
+        if self._settled_cache is not None and self._settled_cache[0] == key:
+            return dict(self._settled_cache[1])
+        import sapien.physx as px
+
+        snap = capture_snapshot(env, include_explicit_fallback=True)
+        robot = env.robot
+        entities = []
+        for attr in ("left_entity", "right_entity"):
+            ent = getattr(robot, attr, None)
+            if ent is not None and all(ent is not e for e in entities):
+                entities.append(ent)
+        qf_fn = getattr(robot, "_entity_qf", None)
+        try:
+            for _ in range(int(settle_steps)):
+                if qf_fn is not None:
+                    for ent in entities:
+                        qf_fn(ent)
+                env.scene.step()
+            after = bool(env.check_success())
+            contacts, _ = _extract_contacts_by_identity(env, self.objects)
+            clamped = sorted(
+                f"{oid}:{arm}"
+                for oid in self.objects
+                for arm in ("left", "right")
+                if grasp_status(env, self.objects, oid, arm, contacts=contacts)["grasped"]
+            )
+            max_speed = 0.0
+            for obj in self.objects.values():
+                ent = getattr(obj.wrapper, "actor", obj.wrapper)
+                if not hasattr(ent, "get_components"):
+                    continue
+                for comp in ent.get_components():
+                    if isinstance(comp, px.PhysxRigidDynamicComponent):
+                        kin = comp.kinematic() if callable(comp.kinematic) else comp.kinematic
+                        if not kin:
+                            max_speed = max(max_speed, float(np.linalg.norm(comp.get_linear_velocity())))
+            settled = bool(after and not clamped and max_speed < 0.05)
+            result = {
+                "settled_check_success": settled,
+                "raw_check_success": raw,
+                "settle_diagnostics": {
+                    "check_success_after_settle": after,
+                    "objects_still_grasped": clamped,
+                    "max_object_speed_mps": round(max_speed, 4),
+                    "settle_steps": int(settle_steps),
+                },
+            }
+        finally:
+            restore_snapshot(env, snap, force_explicit=self.use_explicit_fallback)
+            self._contact_cache_dirty = True
+        self._settled_cache = (self._state_key(), dict(result))
+        return result
+
+    def _ensure_clean_contact_state(self) -> float:
+        """Rebuild the current clean prefix in a fresh scene if an unpack restore left stale contact caches."""
+        if not self._contact_cache_dirty or self.task_env is None:
+            return 0.0
+        ms = self._restore_clean_prefix(len(self.clean_stack))
+        self._contact_cache_dirty = False
+        return ms
 
     def get_object_details(self, object_id: str) -> Dict[str, Any]:
         if self.task_env is None:
@@ -632,6 +757,8 @@ class PrivilegedSimHarness:
                 break
         self.task_env.plan_success = True
         self.task_env.eval_success = False
+        self._contact_cache_dirty = False
+        self._settled_cache = None
         return time.perf_counter() - t0
 
     def _restore_clean_prefix(self, depth: int) -> float:
@@ -664,44 +791,54 @@ class PrivilegedSimHarness:
 
     def compute_geometry(self, op: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """Run read-only geometry and IK in the same planner world as tool execution."""
+        params = dict(params or {})
         if self.task_env is not None and op == "align_ee_for_object_target":
             try:
                 params = {**params, "target_pose": resolve_placement_target(self.objects, params)}
             except (TypeError, ValueError) as exc:
                 return {"error": str(exc)}
-        synced_arm: Optional[str] = None
+        synced_arms: List[str] = []
         if self.task_env is not None and op in (
             "propose_obb_grasps",
             "align_ee_for_object_target",
             "preview_grasp_candidates",
+            "propose_reorient_handover",
+            "propose_pull_closer",
         ):
-            arm_str = str((params or {}).get("arm", "")).lower()
-            if arm_str in ("left", "right"):
-                tool_proxy = "place_object" if op == "align_ee_for_object_target" else "grasp_object"
-                exempt = self._compute_exempt_oids_for_tool(tool_proxy, params or {})
-                self._sync_curobo_obstacles(arm_str, exempt, table_only=False)
-                synced_arm = arm_str
+            arm_str = str(params.get("arm", "")).lower()
+            if op == "propose_reorient_handover" or arm_str in ("auto", ""):
+                synced_arms = ["left", "right"]
+            elif arm_str in ("left", "right"):
+                synced_arms = [arm_str]
+            proxy = "place_object" if op in ("align_ee_for_object_target", "propose_reorient_handover") else "grasp_object"
+            exempt = self._compute_exempt_oids_for_tool(proxy, params)
+            for a in synced_arms:
+                self._sync_curobo_obstacles(a, exempt, table_only=False)
+
+        def _score(r: Any) -> int:
+            if not isinstance(r, dict) or "error" in r:
+                return -1
+            if op == "align_ee_for_object_target":
+                return int(bool(r.get("reachable", False)))
+            return int(r.get("num_feasible", 0) or 0)
+
         try:
-            res = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects)
+            res = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects, init_refs=self.init_refs)
             # Symmetric coarse-AABB fallback for read-only IK checks when a close-contact fixture blocks everything
-            if (
-                synced_arm is not None
-                and isinstance(res, dict)
-                and "error" not in res
-                and (
-                    (op == "propose_obb_grasps" and int(res.get("num_feasible", 0)) == 0)
-                    or (op == "align_ee_for_object_target" and not bool(res.get("reachable", False)))
-                )
-            ):
-                self._sync_curobo_obstacles(synced_arm, set(), table_only=True)
-                res_fb = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects)
+            if synced_arms and op != "preview_grasp_candidates" and _score(res) == 0:
+                for a in synced_arms:
+                    self._sync_curobo_obstacles(a, set(), table_only=True)
+                res_fb = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects, init_refs=self.init_refs)
                 if isinstance(res_fb, dict):
                     res_fb["obstacle_fallback_checked"] = True
-                    res = res_fb
+                    if _score(res_fb) > 0:
+                        res = res_fb
+                    elif isinstance(res, dict):
+                        res["obstacle_fallback_checked"] = True
             return res
         finally:
-            if synced_arm is not None:
-                self._sync_curobo_obstacles(synced_arm, set(), table_only=True)
+            for a in synced_arms:
+                self._sync_curobo_obstacles(a, set(), table_only=True)
 
     @staticmethod
     def _world_to_curobo_pose(planner: Any, arm_str: str, pos_world: np.ndarray) -> List[float]:
@@ -753,7 +890,7 @@ class PrivilegedSimHarness:
                 "pose": [
                     float(planner.robot_origion_pose.p[1]),
                     0.0,
-                    float(0.74 - planner.robot_origion_pose.p[2]),
+                    float(0.74 + float(getattr(self.task_env, "table_z_bias", 0.0)) - planner.robot_origion_pose.p[2]),
                     1.0,
                     0.0,
                     0.0,
@@ -831,23 +968,26 @@ class PrivilegedSimHarness:
         return has_static
 
     def _compute_exempt_oids_for_tool(self, tool_name: str, args: Dict[str, Any]) -> set[str]:
-        """Task-agnostically exempt all dynamic movable rigid bodies, held objects, and close-contact goal fixtures."""
+        """Objects that must NOT be injected as planner obstacles for this tool call.
+
+        Exempt: the manipulated object, anything touching a gripper (held objects), objects resting
+        against the held/target object, fixtures near the placement goal (`place_object` /
+        `move_to_pose`), and objects touching/next to the grasp target (`grasp_object`). All other
+        objects, static fixtures and unrelated dynamic bodies alike (e.g. already-stacked blocks), stay
+        protected as cuboid obstacles; a table-only retry still exists when the coarse boxes block everything.
+        """
         exempt: set[str] = set()
-        if args.get("object_id"):
-            exempt.add(str(args["object_id"]))
+        target_oid = str(args["object_id"]) if args.get("object_id") else None
+        if target_oid:
+            exempt.add(target_oid)
 
-        # Exempt every dynamic movable body based on actual SAPIEN/PhysX dynamics (never relies on contact_points count)
-        for oid, obj in self.objects.items():
-            if not self._is_static_fixture(obj):
-                exempt.add(oid)
-
-        # Always exempt any object currently held/contacting either gripper
         per_obj_contacts, _ = _extract_contacts_by_identity(self.task_env, self.objects)
-        for oid, cinfo in per_obj_contacts.items():
-            if cinfo.get("left_gripper") or cinfo.get("right_gripper"):
-                exempt.add(oid)
+        held = {oid for oid, c in per_obj_contacts.items() if c.get("left_gripper") or c.get("right_gripper")}
+        exempt |= held
+        for oid in list(held) + ([target_oid] if target_oid in per_obj_contacts else []):
+            exempt.update(per_obj_contacts.get(oid, {}).get("other_objects", []))
 
-        # For `place_object` and `move_to_pose`, exempt any static fixture whose coarse AABB is within
+        # For `place_object` and `move_to_pose`, exempt any object whose coarse AABB is within
         # 12 cm of the goal target (or TCP goal), preventing coarse-AABB false rejections on hollow fixtures
         if tool_name in ("place_object", "move_to_pose") and args.get("target_pose"):
             tp = np.asarray(args["target_pose"][:3], dtype=np.float64)
@@ -864,12 +1004,12 @@ class PrivilegedSimHarness:
                 if any(_aabb_min_distance(pt, pt, obb["aabb_min"], obb["aabb_max"]) < 0.12 for pt in pts_check):
                     exempt.add(oid)
 
-        # For `grasp_object`, exempt any static fixture whose coarse AABB overlaps/touches the target object
-        if tool_name == "grasp_object" and args.get("object_id") in self.objects:
-            t_obb = _compute_world_obb(self.objects[str(args["object_id"])])
+        # For `grasp_object`, exempt any object whose coarse AABB overlaps/touches the target object
+        if tool_name == "grasp_object" and target_oid in self.objects:
+            t_obb = _compute_world_obb(self.objects[target_oid])
             if t_obb is not None:
                 for oid, obj in self.objects.items():
-                    if oid == str(args["object_id"]):
+                    if oid == target_oid:
                         continue
                     o_obb = _compute_world_obb(obj)
                     if o_obb is not None and _aabb_min_distance(
@@ -878,10 +1018,163 @@ class PrivilegedSimHarness:
                         exempt.add(oid)
         return exempt
 
+    # ------------------------------------------------------------------------------------------
+    # Primitive resolution (need_plan=True only): explicit, pre-verified step lists
+    # ------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _move_steps(steps: Sequence[Dict[str, Any]]) -> List[Tuple[List[float], Optional[List[float]]]]:
+        return [(list(s["pose"]), s.get("constraint")) for s in steps if s["kind"] == "move"]
+
+    def _resolve_grasp_steps(
+        self, args: Dict[str, Any], arm: str, attempt: Dict[str, Any]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        env = self.task_env
+        oid = str(args.get("object_id", ""))
+        if oid not in self.objects:
+            attempt["stage"] = "tool_parameters"
+            return None, f"Unknown object_id '{oid}'. Valid: {sorted(self.objects.keys())}"
+        pre_grasp_dis = float(args.get("pre_grasp_dis", 0.06))
+        grasp_dis = float(args.get("grasp_dis", 0.0))
+        gripper_pos = float(np.clip(float(args.get("gripper_pos", 0.0)), 0.0, 1.0))
+        lift_dz = max(0.0, float(args.get("lift_dz", 0.0) or 0.0))
+        pre_pose = args.get("pre_grasp_pose_xyz_wxyz")
+        grasp_pose = args.get("grasp_pose_xyz_wxyz")
+        steps: List[Dict[str, Any]] = []
+        meta: Dict[str, Any] = {}
+        if pre_pose is not None or grasp_pose is not None:
+            if not all(
+                isinstance(pose, (list, tuple)) and len(pose) == 7 and np.isfinite(np.asarray(pose, dtype=float)).all()
+                for pose in (pre_pose, grasp_pose)
+            ):
+                attempt["stage"] = "tool_parameters"
+                return None, "An explicit grasp requires both finite 7-D world poses from the geometry candidate."
+            grasp_ee = [float(v) for v in grasp_pose]
+            steps.append({"kind": "gripper", "pos": 1.0})
+            steps.append({"kind": "move", "pose": [float(v) for v in pre_pose], "constraint": None})
+            steps.append({"kind": "move", "pose": grasp_ee, "constraint": None})
+            meta["grasp_mode"] = "explicit"
+        else:
+            native = native_grasp_plan(
+                env, self.objects, oid, arm, pre_grasp_dis=pre_grasp_dis, grasp_dis=grasp_dis,
+                contact_point_id=args.get("contact_point_id"),
+            )
+            if not native.get("ok"):
+                attempt["stage"] = "resolve_grasp_pose"
+                attempt["reason"] = native.get("reason")
+                if native.get("solver_status"):
+                    attempt["solver_status"] = native["solver_status"]
+                return None, (
+                    f"No feasible native contact-point grasp ({native.get('reason')}). Use "
+                    "compute_geometry(op='propose_obb_grasps') and pass one candidate's poses."
+                )
+            commanded = float(env.robot.get_left_gripper_val() if arm == "left" else env.robot.get_right_gripper_val())
+            if commanded < 0.98:
+                steps.append({"kind": "gripper", "pos": 1.0})
+            steps.append({"kind": "move", "pose": list(native["pre_grasp_pose"]), "constraint": None})
+            grasp_ee = list(native["grasp_pose"])
+            if not native.get("single_move"):
+                steps.append({
+                    "kind": "move", "pose": grasp_ee,
+                    "constraint": [1, 1, 1, 0, 0, 0] if native.get("constrained") else None,
+                })
+            meta.update(
+                grasp_mode="native",
+                contact_point_id=native.get("contact_point_id"),
+                constrained_approach=bool(native.get("constrained")),
+            )
+        steps.append({"kind": "gripper", "pos": gripper_pos})
+        if lift_dz > 0.0:
+            seq = plan_pose_sequence(env, arm, self._move_steps(steps))
+            lift_options: List[Tuple[str, List[float]]] = [
+                ("vertical", [grasp_ee[0], grasp_ee[1], grasp_ee[2] + lift_dz] + list(grasp_ee[3:7]))
+            ]
+            shoulder = _arm_shoulder_xyz(env, arm)
+            inward = np.array([shoulder[0] - grasp_ee[0], shoulder[1] - grasp_ee[1]])
+            if np.linalg.norm(inward) > 1e-6:
+                inward = inward / np.linalg.norm(inward) * 0.8 * lift_dz
+                lift_options.append((
+                    "inward_radial_relief",
+                    [grasp_ee[0] + inward[0], grasp_ee[1] + inward[1], grasp_ee[2] + lift_dz] + list(grasp_ee[3:7]),
+                ))
+            chosen = lift_options[0]
+            if seq["ok"]:
+                for label, pose in lift_options:
+                    if plan_pose_sequence(env, arm, [(pose, None)], start_qpos=seq["final_qpos"])["ok"]:
+                        chosen = (label, pose)
+                        break
+            steps.append({"kind": "move", "pose": chosen[1], "constraint": None})
+            meta["lift_mode"] = chosen[0]
+            meta["lift_dz"] = lift_dz
+        return {**args, _STEPS_KEY: steps, "_resolved": meta}, None
+
+    def _resolve_place_steps(
+        self, args: Dict[str, Any], arm: str, attempt: Dict[str, Any]
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        env = self.task_env
+        oid = str(args.get("object_id", ""))
+        if oid not in self.objects:
+            attempt["stage"] = "tool_parameters"
+            return None, f"Unknown object_id '{oid}'. Valid: {sorted(self.objects.keys())}"
+        fp_id = args.get("functional_point_id", None)
+        fp_id = int(fp_id) if fp_id is not None else None
+        constrain = str(args.get("constrain", "auto"))
+        pre_dis = float(args.get("pre_dis", 0.06))
+        dis = float(args.get("dis", 0.0))
+        pre_dis_axis = args.get("pre_dis_axis", "fp" if fp_id is not None else "grasp")
+        is_open = bool(args.get("is_open", True))
+        retreat = max(0.0, float(args.get("retreat_dis", 0.0) or 0.0)) if is_open else 0.0
+        try:
+            res = compute_safe_place_poses(
+                env, self.objects, self.init_refs, oid, arm, args["target_pose"], constrain=constrain,
+                functional_point_id=fp_id, pre_dis=pre_dis, dis=dis, pre_dis_axis=pre_dis_axis,
+                retreat_dis=retreat, verify=True,
+            )
+        except (TypeError, ValueError, KeyError) as exc:
+            attempt["stage"] = "tool_parameters"
+            return None, str(exc)
+        meta = {
+            "placement_mode": res.get("mode"),
+            "offset_deg": res.get("offset_deg"),
+            "orientation_autocorrected": res.get("orientation_autocorrected"),
+            "placed_object_pose_xyz_wxyz": res.get("object_pose"),
+            "candidates_tested": res.get("candidates_tested"),
+        }
+        attempt["placement"] = meta
+        if not res.get("feasible"):
+            failed = str(res.get("failed_step") or "pre")
+            idx = {"pre": 0, "final": 1, "retreat": 2}.get(failed, 0)
+            pose = [res["pre_pose"], res["final_pose"], res.get("retreat_pose") or res["final_pose"]][idx]
+            attempt["stage"] = "plan_path"
+            attempt["failed_moves"] = [{
+                "move_index": idx + 1,
+                "target_xyz": [round(float(v), 4) for v in pose[:3]],
+                "planner_status": res.get("planner_status"),
+                "solver_status": res.get("solver_status"),
+                "base_horizontal_distance_m": _base_horizontal_distance(env, arm, pose[:3]),
+                "precheck": True,
+            }]
+            return None, f"place_object did not complete (plan_path): no IK-feasible placement among {res.get('candidates_tested')} orientations."
+        steps: List[Dict[str, Any]] = [
+            {"kind": "move", "pose": list(res["pre_pose"]), "constraint": None},
+            {"kind": "move", "pose": list(res["final_pose"]), "constraint": None},
+        ]
+        if is_open:
+            steps.append({"kind": "gripper", "pos": 1.0})
+            if retreat > 0.0 and res.get("retreat_pose"):
+                steps.append({"kind": "move", "pose": list(res["retreat_pose"]), "constraint": None})
+        return {**args, _STEPS_KEY: steps, "_resolved": meta}, None
+
     def exec_primitive(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Atomically execute a native RoboTwin primitive with static obstacle awareness; auto-rollback on ANY failure."""
+        """Atomically execute a native RoboTwin primitive with obstacle awareness; auto-rollback on ANY failure.
+
+        Every move of the primitive is verified sequentially with cuRobo before physics is stepped, so
+        planning failures cost no rollback. Grasps open first, are verified to hold the object (and to
+        lift it when `lift_dz > 0`), and placements use the numerically safe, IK-swept solver.
+        """
         if self.task_env is None:
             return {"ok": False, "error": "No active episode loaded."}
+        args = {k: v for k, v in (args or {}).items() if not str(k).startswith("_")}
         if tool_name == "place_object":
             try:
                 args = {**args, "target_pose": resolve_placement_target(self.objects, args)}
@@ -889,24 +1182,28 @@ class PrivilegedSimHarness:
                 return {"ok": False, "error": str(exc), "stack_depth": len(self.clean_stack)}
 
         t0 = time.perf_counter()
-        left_len_before = len(self.task_env.left_joint_path)
-        right_len_before = len(self.task_env.right_joint_path)
+        rebuild_ms = self._ensure_clean_contact_state()
+        env = self.task_env
+        left_len_before = len(env.left_joint_path)
+        right_len_before = len(env.right_joint_path)
 
         arm_str = str(args.get("arm", "")).lower()
-        exempt_oids = self._compute_exempt_oids_for_tool(tool_name, args)
+        exempt_oids = self._compute_exempt_oids_for_tool(tool_name, args) if arm_str in ("left", "right") else set()
         injected_obstacles: List[str] = []
         used_obstacle_fallback = False
         if arm_str in ("left", "right") and tool_name != "set_gripper":
             injected_obstacles = self._sync_curobo_obstacles(arm_str, exempt_oids, table_only=False)
 
-        self.task_env.plan_success = True
-        self.task_env.need_plan = True
-        self.task_env.save_data = False
+        env.plan_success = True
+        env.need_plan = True
+        env.save_data = False
 
         err_msg: Optional[str] = None
         ok = False
         stepped_physics = False
         diagnostics: List[Dict[str, Any]] = []
+        exec_args: Dict[str, Any] = dict(args)
+        extras: Dict[str, Any] = {}
 
         def recover_failed_attempt() -> float:
             if stepped_physics:
@@ -919,13 +1216,28 @@ class PrivilegedSimHarness:
 
         try:
             def _attempt_once() -> Tuple[bool, Optional[str]]:
-                nonlocal stepped_physics
+                nonlocal stepped_physics, exec_args
                 stepped_physics = False
+                env_now = self.task_env
                 obstacle_mode = "table_only" if used_obstacle_fallback or not injected_obstacles else "static_fixtures"
                 attempt: Dict[str, Any] = {"obstacle_mode": obstacle_mode}
                 diagnostics.append(attempt)
+                if arm_str not in ("left", "right"):
+                    attempt["stage"] = "tool_parameters"
+                    return False, f"Invalid arm '{arm_str}'. Must be 'left' or 'right'."
+
+                if tool_name == "grasp_object":
+                    run_args, res_err = self._resolve_grasp_steps(args, arm_str, attempt)
+                elif tool_name == "place_object":
+                    run_args, res_err = self._resolve_place_steps(args, arm_str, attempt)
+                else:
+                    run_args, res_err = dict(args), None
+                if res_err is not None or run_args is None:
+                    attempt.setdefault("stage", "tool_parameters")
+                    return False, res_err or f"{tool_name} could not be resolved."
+
                 try:
-                    act_tuple, build_err = build_primitive_action(self.task_env, self.objects, tool_name, args)
+                    act_tuple, build_err = build_primitive_action(env_now, self.objects, tool_name, run_args)
                 except AssertionError as exc:
                     if tool_name != "grasp_object" or "target_pose cannot be None" not in str(exc):
                         raise
@@ -941,30 +1253,79 @@ class PrivilegedSimHarness:
                     if sub_act.action == "move" and sub_act.target_pose is None:
                         attempt["stage"] = "resolve_target_pose"
                         return False, f"{tool_name} did not produce a target pose."
-                failures: List[Dict[str, Any]] = []
-                take_dense_action = self.task_env.take_dense_action
 
-                def observe_dense_action(*args: Any, **kwargs: Any):
+                # Verify the whole move sequence before any physics step (no rollback needed on failure).
+                moves = [(list(a.target_pose), a.args.get("constraint_pose")) for a in act_tuple[1] if a.action == "move"]
+                if moves:
+                    seq = plan_pose_sequence(env_now, arm_str, moves)
+                    if not seq["ok"]:
+                        idx = int(seq["failed_step"] or 0)
+                        xyz = moves[idx][0][:3]
+                        attempt["stage"] = "plan_path"
+                        attempt["failed_moves"] = [{
+                            "move_index": idx + 1,
+                            "target_xyz": [round(float(v), 4) for v in xyz],
+                            "planner_status": seq.get("planner_status"),
+                            "solver_status": seq.get("solver_status"),
+                            "base_horizontal_distance_m": _base_horizontal_distance(env_now, arm_str, xyz),
+                            "precheck": True,
+                        }]
+                        return False, f"{tool_name} did not complete (plan_path)."
+
+                obj_z_before: Optional[float] = None
+                if tool_name == "grasp_object":
+                    obj_z_before = float(self.objects[str(args["object_id"])].wrapper.get_pose().p[2])
+
+                failures: List[Dict[str, Any]] = []
+                take_dense_action = env_now.take_dense_action
+
+                def observe_dense_action(*a: Any, **kw: Any):
                     nonlocal stepped_physics
                     stepped_physics = True
-                    return take_dense_action(*args, **kwargs)
+                    return take_dense_action(*a, **kw)
 
-                self.task_env.take_dense_action = observe_dense_action
+                env_now.take_dense_action = observe_dense_action
                 try:
-                    with _observe_plan_path(self.task_env.robot, arm_str, failures):
-                        res = self.task_env.move(act_tuple)
+                    with _observe_plan_path(env_now.robot, arm_str, failures):
+                        res = env_now.move(act_tuple)
                 finally:
-                    self.task_env.take_dense_action = take_dense_action
-                if res and self.task_env.plan_success:
-                    if tool_name == "grasp_object" and args.get("grasp_pose_xyz_wxyz") is not None:
-                        contacts, _ = _extract_contacts_by_identity(self.task_env, self.objects)
-                        if not contacts[str(args["object_id"])][f"{arm_str}_gripper"]:
-                            attempt["stage"] = "verify_grasp_contact"
+                    env_now.take_dense_action = take_dense_action
+                if not (res and env_now.plan_success):
+                    attempt["stage"] = "plan_path" if failures else "execute_native_actions"
+                    attempt["failed_moves"] = failures
+                    return False, f"{tool_name} did not complete ({attempt['stage']})."
+
+                if tool_name == "grasp_object":
+                    oid = str(args["object_id"])
+                    gs = grasp_status(env_now, self.objects, oid, arm_str)
+                    lift_dz = max(0.0, float(args.get("lift_dz", 0.0) or 0.0))
+                    extras.update(
+                        grasp_contact=gs["grasp_contact"],
+                        bilateral_grasp=gs["bilateral_grasp"],
+                        grasped=gs["grasped"],
+                        actual_opening_m=gs["actual_opening_m"],
+                        grasp_relation=gs["relation"],
+                        lift_delta_z_m=None,
+                    )
+                    if lift_dz > 0.0:
+                        dz = float(self.objects[oid].wrapper.get_pose().p[2]) - float(obj_z_before or 0.0)
+                        extras["lift_delta_z_m"] = round(dz, 4)
+                        if not gs["grasped"] or dz < 0.4 * lift_dz:
+                            attempt["stage"] = "verify_lift"
+                            return False, (
+                                f"The object did not follow the lift (object dz={dz:.3f} m for lift_dz={lift_dz:.3f} m, "
+                                f"gripper relation: {gs['relation']})."
+                            )
+                    elif bool(args.get("verify_contact", True)) and not gs["grasped"]:
+                        attempt["stage"] = "verify_grasp_contact"
+                        if gs["relation"] == "no_contact":
                             return False, "The close completed with no contact between the requested object and gripper."
-                    return True, None
-                attempt["stage"] = "plan_path" if failures else "execute_native_actions"
-                attempt["failed_moves"] = failures
-                return False, f"{tool_name} did not complete ({attempt['stage']})."
+                        return False, (
+                            f"The gripper did not pinch the object (relation: {gs['relation']}, opening "
+                            f"{gs['actual_opening_m']:.4f} m, fingers in contact: {gs['finger_links_in_contact']})."
+                        )
+                exec_args = run_args
+                return True, None
 
             ok, err_msg = _attempt_once()
 
@@ -975,7 +1336,7 @@ class PrivilegedSimHarness:
                 and diagnostics[-1].get("stage") in (
                     "resolve_grasp_pose", "resolve_target_pose", "plan_path", "execute_native_actions",
                 )
-                and tool_name in ("grasp_object", "place_object", "move_to_pose", "move_by_displacement")
+                and tool_name in ("grasp_object", "place_object", "move_to_pose", "move_by_displacement", "back_to_origin")
                 and arm_str in ("left", "right")
             ):
                 recover_failed_attempt()
@@ -992,17 +1353,20 @@ class PrivilegedSimHarness:
         elapsed = time.perf_counter() - t0
 
         if not ok:
+            physics_was_stepped = stepped_physics
             rb_ms = recover_failed_attempt()
             state = self.get_scene_state(include_image=True)
             return {
                 "ok": False,
                 "rolled_back": True,
+                "physics_stepped": physics_was_stepped,
                 "rollback_ms": round(rb_ms, 3),
                 "elapsed_sec": round(elapsed, 3),
                 "injected_obstacles": injected_obstacles,
                 "obstacle_fallback": used_obstacle_fallback,
                 "error": err_msg or "Unknown planning failure.",
                 "planning_failure": diagnostics,
+                **extras,
                 **state,
             }
 
@@ -1015,7 +1379,7 @@ class PrivilegedSimHarness:
             CleanActionEntry(
                 step_idx=step_idx,
                 tool_name=tool_name,
-                args=deepcopy(args),
+                args=deepcopy(exec_args),
                 cached_left_paths=cached_left,
                 cached_right_paths=cached_right,
                 snapshot_after=s_after,
@@ -1025,10 +1389,7 @@ class PrivilegedSimHarness:
         self.checkpoints.append(s_after)
 
         state = self.get_scene_state(include_image=True)
-        if tool_name == "grasp_object":
-            selected_object = state["scene_state"]["objects"][str(args["object_id"])]
-            state["grasp_contact"] = selected_object["contacts"][f"{arm_str}_gripper"]
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "rolled_back": False,
             "step_idx": step_idx,
@@ -1036,8 +1397,16 @@ class PrivilegedSimHarness:
             "injected_obstacles": injected_obstacles,
             "obstacle_fallback": used_obstacle_fallback,
             "check_success": bool(state["scene_state"]["check_success"]),
-            **state,
+            "settled_check_success": bool(state["scene_state"].get("settled_check_success", False)),
+            "grippers_clear_of_objects": bool(state["scene_state"].get("grippers_clear_of_objects", False)),
         }
+        if exec_args.get("_resolved"):
+            out["resolved_plan"] = deepcopy(exec_args["_resolved"])
+        if rebuild_ms:
+            out["contact_state_rebuild_ms"] = round(rebuild_ms, 3)
+        out.update(extras)
+        out.update(state)
+        return out
 
     def rollback(self, to_step: int) -> Dict[str, Any]:
         """Prune the branch and replay the surviving prefix from the takeover state."""
@@ -1052,7 +1421,10 @@ class PrivilegedSimHarness:
                 "error": f"Invalid to_step={target}. Valid checkpoint range: [0, {len(self.checkpoints) - 1}].",
             }
 
-        rb_ms = self._restore_clean_prefix(target) if target != prev_depth else 0.0
+        if target != prev_depth:
+            rb_ms = self._restore_clean_prefix(target)
+        else:
+            rb_ms = self._ensure_clean_contact_state()
 
         state = self.get_scene_state(include_image=True)
         return {
@@ -1068,7 +1440,7 @@ class PrivilegedSimHarness:
             {
                 "step_idx": e.step_idx,
                 "tool_name": e.tool_name,
-                "args": deepcopy(e.args),
+                "args": {k: deepcopy(v) for k, v in e.args.items() if not str(k).startswith("_")},
                 "elapsed_sec": round(e.elapsed_sec, 3),
             }
             for e in self.clean_stack

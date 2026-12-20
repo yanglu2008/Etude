@@ -58,18 +58,23 @@ def load_video_frames(video_path: Path, step_indices: Sequence[int]) -> Dict[int
     """Decode specific 0-indexed frames from `full_video.mp4` as RGB uint8 arrays."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError(f"Failed to open video: {video_path}")
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    wanted = sorted(set(max(0, min(int(s), total_frames - 1)) for s in step_indices))
-    frames: Dict[int, np.ndarray] = {}
-    for idx in wanted:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ok, bgr = cap.read()
-        if not ok:
-            raise RuntimeError(f"Failed reading frame {idx} from {video_path}")
-        frames[idx] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    cap.release()
-    return frames
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            raise RuntimeError(f"Video contains no readable frames: {video_path}")
+        wanted = sorted(set(max(0, min(int(s), total_frames - 1)) for s in step_indices))
+        frames: Dict[int, np.ndarray] = {}
+        for idx in wanted:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                raise RuntimeError(f"Failed reading frame {idx} from {video_path}")
+            frames[idx] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return frames
+    finally:
+        cap.release()
 
 
 def select_router_frame_steps(
@@ -218,12 +223,17 @@ def build_user_prompt(
             step_tags.append(f"step={s}")
     frame_list_str = ", ".join(step_tags)
 
+    task_pattern_line = (
+        "- Standard dual-arm execution pattern for `hanging_mug`: (1) Left arm picks up the mug, rotates/places it near table center; "
+        "(2) Right arm grasps the upright mug cleanly and hangs its handle onto the wooden/metal rack hook on the right.\n"
+        if task_name == "hanging_mug"
+        else ""
+    )
     return (
         f"## Failed Episode Context\n"
         f"- Task: `{task_name}` (seed={seed}, episode FAILED at step={total_steps})\n"
         f"- Task instruction: \"{instruction}\"\n"
-        f"- Standard dual-arm execution pattern for `hanging_mug`: (1) Left arm picks up the mug, rotates/places it near table center; "
-        f"(2) Right arm grasps the upright mug cleanly and hangs its handle onto the wooden/metal rack hook on the right.\n"
+        f"{task_pattern_line}"
         f"- ProgressHead online stall monitor triggered at **`t_now={t_now}`** with causal stall-onset anchor **`t_stall={t_stall}`**.\n"
         f"- Trigger reason: `{trigger_reason}`\n\n"
         f"## ProgressHead Curve (per 32-step chunk)\n"
@@ -326,9 +336,10 @@ def save_router_inspect_board(
         y=0.98,
     )
 
+    max_frame_idx = max(frames.keys())
     for col, (st, title, border_hex) in enumerate(panel_specs):
         ax = fig.add_subplot(gs[0, col])
-        rgb = frames[st]
+        rgb = frames[min(st, max_frame_idx)]
         ax.imshow(rgb)
         ax.set_title(title, fontsize=10.5, fontweight="bold" if border_hex in ("#e74c3c", "#f1c40f") else "normal")
         ax.set_xticks([])
@@ -463,7 +474,7 @@ class CausalRouter:
                     endpoint,
                     headers=headers,
                     json=payload,
-                    timeout=(20, 120),
+                    timeout=(20, self.timeout_s),
                     stream=True,
                 ) as resp:
                     check_model_response(resp)
@@ -473,6 +484,7 @@ class CausalRouter:
                     finish_reason: Optional[str] = None
                     usage: Dict[str, Any] = {}
                     resp_id = None
+                    saw_sse_data = False
 
                     for raw_line in resp.iter_lines(decode_unicode=True):
                         if not raw_line:
@@ -480,10 +492,13 @@ class CausalRouter:
                         line = raw_line.strip()
                         if not line.startswith("data:"):
                             continue
+                        saw_sse_data = True
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
                             break
                         chunk = json.loads(data_str)
+                        if chunk.get("error"):
+                            raise RuntimeError(f"Model gateway stream error: {str(chunk['error'])[:200]}")
                         if resp_id is None and chunk.get("id"):
                             resp_id = chunk.get("id")
                         if chunk.get("usage"):
@@ -498,6 +513,9 @@ class CausalRouter:
                                 reasoning_parts.append(str(delta["reasoning_content"]))
                             if delta.get("content"):
                                 content_parts.append(str(delta["content"]))
+
+                if not saw_sse_data or (not content_parts and not reasoning_parts and finish_reason is None):
+                    raise RuntimeError("Empty or non-SSE 200 response from model gateway")
 
                 latency = time.perf_counter() - t0
                 assembled = {
@@ -518,13 +536,24 @@ class CausalRouter:
                 }
                 return assembled, latency
             except Exception as exc:
+                if (
+                    isinstance(exc, requests.HTTPError)
+                    and exc.response is not None
+                    and 400 <= exc.response.status_code < 500
+                    and exc.response.status_code != 429
+                ):
+                    raise
                 last_err = exc
-                wait = max(getattr(exc, "retry_after_s", 0.0), min(15.0, 2.5 * attempt))
+                retry_after = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+                if retry_after > 300.0:
+                    raise RuntimeError(f"VLM gateway retry_after_s={retry_after:.0f}s exceeds 300s cap") from exc
+                wait = min(300.0, max(retry_after, min(15.0, 2.5 * attempt)))
                 print(
                     f"  [API retry {attempt}/{self.max_retries}] model={self.model} err={exc} (sleep {wait:.1f}s)",
                     flush=True,
                 )
-                time.sleep(wait)
+                if attempt < self.max_retries:
+                    time.sleep(wait)
         raise RuntimeError(f"VLM API failed after {self.max_retries} attempts: {last_err}")
 
     def route_episode(self, ep_dir: Path, out_dir: Path) -> Dict[str, Any]:
@@ -543,12 +572,13 @@ class CausalRouter:
         seed = int(trace["seed"])
         instruction = str(trace["instruction"])
         total_steps = int(trace["total_steps"])
-        t_stall = int(first_trig.get("t_stall", total_steps // 3))
-        t_now = int(first_trig.get("t_now", total_steps // 2))
+        t_stall = int(first_trig["t_stall"]) if first_trig.get("t_stall") is not None else (total_steps // 3)
+        t_now = int(first_trig["t_now"]) if first_trig.get("t_now") is not None else (total_steps // 2)
         trigger_reason = str(first_trig.get("reason", "unknown"))
 
         sampled_steps = select_router_frame_steps(total_steps=total_steps, t_stall=t_stall, t_now=t_now)
         raw_frames = load_video_frames(video_path, sampled_steps)
+        sampled_steps = sorted(raw_frames.keys())
 
         watermarked_imgs: List[np.ndarray] = []
         saved_image_files: List[str] = []

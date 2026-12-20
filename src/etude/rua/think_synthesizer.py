@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 import random
 import re
 import sys
@@ -74,11 +75,15 @@ _FORBIDDEN_PATTERNS: List[Tuple[str, str]] = [
     (r"(?:^|\n)\s*[-*•]\s+", "contains bullet list"),
     (r"(?:^|\s)\d+\.\s+", "contains numbered list"),
     (
-        r"\b(?:visual anomaly|counterfactual|preventive action|diagnosis|recovery direction|step \d+|plan)\s*:",
+        r"\b(?:visual anomaly|counterfactual|preventive action|diagnosis|recovery(?:\s+direction)?|observation|note|rationale|summary|step \d+|plan)\s*:",
         "contains section header label",
     ),
     (
-        r"\b(?:place_object|grasp_object|move_to_pose|move_by_displacement|back_to_origin|set_gripper|propose_obb_grasps|t_cause|t_now|check_success)\b",
+        r"\b(?:place_object|grasp_object|move_to_pose|move_by_displacement|back_to_origin|set_gripper|"
+        r"propose_obb_grasps|propose_reorient_handover|propose_pull_closer|align_ee_for_object_target|"
+        r"preview_grasp_candidates|compute_geometry|get_object_details|get_scene_state|rollback|declare_infeasible|"
+        r"t_cause|t_now|check_success|settled_check_success|grippers_clear_of_objects|up_z_vs_init|"
+        r"functional_point(?:_id)?|contact_point(?:_id)?|target_pose|clean_tool_trace|inplace_recovery|causal_prevention)\b",
         "leaks internal tool or variable name",
     ),
 ]
@@ -102,8 +107,8 @@ def validate_think_sentence(text: str) -> Tuple[bool, List[str]]:
     for pat, msg in _FORBIDDEN_PATTERNS:
         if re.search(pat, inner, flags=re.IGNORECASE):
             errors.append(msg)
-    # Count sentences roughly
-    sents = [x.strip() for x in re.split(r"[.!?]+", inner) if x.strip()]
+    # Count sentences roughly (do not split on decimal points like 0.5)
+    sents = [x.strip() for x in re.split(r"(?<!\d)[.!?]+(?!\d)", inner) if x.strip()]
     if len(sents) < 1 or len(sents) > 4:
         errors.append(f"sentence count {len(sents)} outside 1–4 range")
     words = inner.split()
@@ -112,7 +117,28 @@ def validate_think_sentence(text: str) -> Tuple[bool, List[str]]:
     return len(errors) == 0, errors
 
 
-def summarize_clean_tool_trace(clean_tool_trace: List[Dict[str, Any]]) -> str:
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_torch_save(payload: Any, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def summarize_clean_tool_trace(clean_tool_trace: List[Dict[str, Any]], include_coordinates: bool = True) -> str:
     """Create a concise human- and LLM-readable summary of the pruned waste-free action sequence."""
     parts: List[str] = []
     for entry in clean_tool_trace:
@@ -121,35 +147,61 @@ def summarize_clean_tool_trace(clean_tool_trace: List[Dict[str, Any]]) -> str:
         arm = args.get("arm", "")
         if name == "grasp_object":
             oid = args.get("object_id", "object")
-            parts.append(f"{arm} arm grasps {oid}")
+            is_obb = args.get("grasp_pose_xyz_wxyz") is not None or args.get("pre_grasp_pose_xyz_wxyz") is not None
+            lift_dz = _safe_float(args.get("lift_dz"), 0.0)
+            grasp_kind = "uses an explicit OBB grasp on" if is_obb else "grasps"
+            lift_str = " and lifts it to verify pickup" if lift_dz > 0.0 else ""
+            parts.append(f"{arm} arm {grasp_kind} {oid}{lift_str}")
         elif name == "place_object":
             oid = args.get("object_id", "object")
-            is_open = args.get("is_open", True)
+            is_open = bool(args.get("is_open", True)) if args.get("is_open") is not None else True
             constrain = args.get("constrain", "auto")
             fp_id = args.get("functional_point_id")
+            retreat_dis = _safe_float(args.get("retreat_dis"), 0.0)
             mode = "aligns & seats" if (constrain == "align" or fp_id is not None) else "sets down"
-            pose = args.get("target_pose") or []
-            target = f" at world position ({pose[0]:.3f}, {pose[1]:.3f}, {pose[2]:.3f})" if len(pose) >= 3 else ""
+            pose = args.get("target_pose")
+            coord_str = ""
+            if include_coordinates and isinstance(pose, (list, tuple)) and len(pose) >= 3:
+                coord_str = f" at world position ({_safe_float(pose[0]):.3f}, {_safe_float(pose[1]):.3f}, {_safe_float(pose[2]):.3f})"
             target_oid = args.get("target_object_id")
             if target_oid is not None:
-                target = f" at destination {target_oid} functional point {args.get('target_functional_point_id')}" + target
-            alignment = f" using functional point {fp_id}" if fp_id is not None else " using the object origin"
-            rel = "and releases" if is_open else "while holding"
+                target = f" at destination {target_oid} attachment point {args.get('target_functional_point_id')}" + coord_str
+            else:
+                target = coord_str if coord_str else " at the target support pose"
+            alignment = f" using alignment point {fp_id}" if fp_id is not None else " using the object origin"
+            if is_open:
+                rel = "releases and retreats" if retreat_dis > 0.0 else "and releases"
+            else:
+                rel = "while holding"
             parts.append(f"{arm} arm {mode} {oid}{target}{alignment} {rel}")
         elif name == "back_to_origin":
             parts.append(f"{arm} arm retracts to home pose")
         elif name == "move_by_displacement":
-            dx = float(args.get("dx", 0.0) or 0.0)
-            dy = float(args.get("dy", 0.0) or 0.0)
-            dz = float(args.get("dz", 0.0) or 0.0)
+            dx = _safe_float(args.get("dx"), 0.0)
+            dy = _safe_float(args.get("dy"), 0.0)
+            dz = _safe_float(args.get("dz"), 0.0)
             axis = args.get("move_axis", "world")
-            parts.append(f"{arm} arm translates ({dx:+.2f},{dy:+.2f},{dz:+.2f}m, {axis})")
+            if include_coordinates:
+                parts.append(f"{arm} arm translates ({dx:+.2f},{dy:+.2f},{dz:+.2f}m, {axis})")
+            else:
+                dirs: List[str] = []
+                if dz > 0.015:
+                    dirs.append("retracts along the wrist" if axis == "arm" else "lifts upward")
+                elif dz < -0.015:
+                    dirs.append("advances along the wrist" if axis == "arm" else "lowers downward")
+                if abs(dx) > 0.015 or abs(dy) > 0.015:
+                    dirs.append("shifts laterally")
+                motion = " and ".join(dirs) if dirs else "makes a small position adjustment"
+                parts.append(f"{arm} arm {motion}")
         elif name == "move_to_pose":
-            tp = args.get("target_pose") or [0, 0, 0]
-            parts.append(f"{arm} arm moves to pose ({tp[0]:.2f},{tp[1]:.2f},{tp[2]:.2f})")
+            tp = args.get("target_pose")
+            if include_coordinates and isinstance(tp, (list, tuple)) and len(tp) >= 3:
+                parts.append(f"{arm} arm moves to pose ({_safe_float(tp[0]):.2f},{_safe_float(tp[1]):.2f},{_safe_float(tp[2]):.2f})")
+            else:
+                parts.append(f"{arm} arm repositions to a target pose")
         elif name == "set_gripper":
-            val = float(args.get("target_pos", 1.0))
-            parts.append(f"{arm} gripper {'opens' if val >= 0.5 else 'closes'} ({val:.1f})")
+            val = _safe_float(args.get("target_pos"), 1.0)
+            parts.append(f"{arm} gripper {'opens' if val >= 0.5 else 'closes'} ({val:.1f})" if include_coordinates else f"{arm} gripper {'opens' if val >= 0.5 else 'closes'}")
         else:
             parts.append(f"{name}({arm})")
     return "; ".join(parts)
@@ -180,28 +232,53 @@ def _call_synth_api(
             with requests.post(endpoint, headers=headers, json=payload, timeout=(20, 180), stream=True) as resp:
                 check_model_response(resp)
                 parts: List[str] = []
+                reasoning_parts: List[str] = []
+                finish_reason: Optional[str] = None
                 usage: Dict[str, Any] = {}
+                saw_sse_data = False
                 for raw in resp.iter_lines(decode_unicode=True):
                     if not raw:
                         continue
                     line = raw.strip()
                     if not line.startswith("data:"):
                         continue
+                    saw_sse_data = True
                     data_str = line[5:].strip()
                     if data_str == "[DONE]":
                         break
                     chunk = json.loads(data_str)
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Model gateway stream error: {str(chunk['error'])[:200]}")
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     choices = chunk.get("choices") or []
                     if choices:
-                        delta = choices[0].get("delta") or {}
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = c0["finish_reason"]
+                        delta = c0.get("delta") or {}
+                        if delta.get("reasoning_content"):
+                            reasoning_parts.append(str(delta["reasoning_content"]))
                         if delta.get("content"):
                             parts.append(str(delta["content"]))
+            if not saw_sse_data or (not parts and not reasoning_parts and finish_reason is None):
+                raise RuntimeError("Empty or non-SSE 200 response from model gateway")
+            if finish_reason == "length" and not parts:
+                print(f"  [ThinkSynth WARN] truncated (length) with empty content (model={model})", flush=True)
             return "".join(parts).strip(), usage, time.perf_counter() - t0
         except Exception as exc:
+            if (
+                isinstance(exc, requests.HTTPError)
+                and exc.response is not None
+                and 400 <= exc.response.status_code < 500
+                and exc.response.status_code != 429
+            ):
+                raise
             last_err = exc
-            wait = max(getattr(exc, "retry_after_s", 0.0), min(25.0, 2.0 * (2 ** (attempt - 1))))
+            retry_after = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+            if retry_after > 300.0:
+                raise RuntimeError(f"Think synthesizer gateway retry_after_s={retry_after:.0f}s exceeds 300s cap") from exc
+            wait = min(300.0, max(retry_after, min(25.0, 2.0 * (2 ** (attempt - 1)))))
             if attempt < max_retries:
                 time.sleep(wait + random.uniform(0.1, 1.2))
     raise RuntimeError(f"Think synthesizer API failed after {max_retries} attempts: {last_err}")
@@ -227,7 +304,8 @@ def synthesize_one_sample(
     res_data = json.loads(result_path.read_text(encoding="utf-8"))
     insp = inspector_by_ep.get(ep_name) or {}
     clean_trace = res_data.get("clean_tool_trace") or []
-    trace_summary = summarize_clean_tool_trace(clean_trace)
+    trace_summary = summarize_clean_tool_trace(clean_trace, include_coordinates=True)
+    prompt_trace_summary = summarize_clean_tool_trace(clean_trace, include_coordinates=False)
 
     # 1. Build & verify causal visual context metadata via `etude.progress` subsystem
     ctx_spec = build_causal_visual_context_spec(
@@ -258,7 +336,7 @@ def synthesize_one_sample(
         f"Track: `{track}`\n"
         f"{diag_block}\n\n"
         f"Verified waste-free corrective actions actually executed ({len(clean_trace)} steps):\n"
-        f"{trace_summary}\n\n"
+        f"{prompt_trace_summary}\n\n"
         "Use the executed placement and functional-point information for the corrective action. "
         "Mention a support surface only if the evidence establishes it. Never copy numerical coordinates into the thought.\n"
         f"Write the final natural-language `<think>...</think>` now (1–3 smooth sentences, ZERO brackets, ZERO arrows, ZERO numbering, ZERO labels, ZERO tool names)."
@@ -308,14 +386,14 @@ def synthesize_one_sample(
     res_data["think_sentence"] = think_text
     res_data["causal_visual_context_spec"] = ctx_spec
     res_data["clean_tool_trace_summary"] = trace_summary
-    result_path.write_text(json.dumps(res_data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_text(result_path, json.dumps(res_data, indent=2, ensure_ascii=False))
 
     if traj_path.exists():
         traj_payload = torch.load(traj_path, map_location="cpu", weights_only=False)
         traj_payload["think_sentence"] = think_text
         traj_payload["causal_visual_context_spec"] = ctx_spec
         traj_payload["clean_tool_trace_summary"] = trace_summary
-        torch.save(traj_payload, traj_path)
+        _atomic_torch_save(traj_payload, traj_path)
 
     print(
         f"  [ThinkSynth OK] {ep_name} | {track} | ctx={ctx_spec['mode']}({ctx_spec['num_frames']}f, ver={ctx_spec['verified']}) | "
@@ -362,13 +440,15 @@ def synthesize_all(
     prov = cfg["providers"][prov_name]
     base_url = str(prov["base_url"]).rstrip("/")
     api_key = str(prov["api_key"])
+    resolved_model = str(model or prov["model"])
 
     golden = [r for r in rua_summary.get("results", []) if r.get("hard_gate_passed")]
     print(f"[ThinkSynth] Synthesizing `<think>` + Progress context for {len(golden)} golden samples (workers={max_workers})...", flush=True)
 
     entries: List[Dict[str, Any]] = []
+    failed_samples: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(golden)))) as pool:
-        futs = [
+        fut_map = {
             pool.submit(
                 synthesize_one_sample,
                 sample_entry=g,
@@ -377,27 +457,43 @@ def synthesize_all(
                 output_dir=rua_output_dir,
                 base_url=base_url,
                 api_key=api_key,
-                model=model,
-            )
+                model=resolved_model,
+            ): g
             for g in golden
-        ]
-        for fut in as_completed(futs):
-            entries.append(fut.result())
+        }
+        for fut in as_completed(fut_map):
+            sample = fut_map[fut]
+            try:
+                entries.append(fut.result())
+            except Exception as exc:
+                err_rec = {
+                    "episode_name": sample.get("episode_name"),
+                    "track": sample.get("track"),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                failed_samples.append(err_rec)
+                print(
+                    f"  [ThinkSynth FAIL] {err_rec['episode_name']} | {err_rec['track']} | {err_rec['error']}",
+                    flush=True,
+                )
 
     entries.sort(key=lambda x: (x["track"], x["episode_name"]))
+    failed_samples.sort(key=lambda x: (str(x.get("track")), str(x.get("episode_name"))))
     index_payload = {
-        "model": model,
+        "model": resolved_model,
         "num_golden_samples": len(entries),
+        "num_failed": len(failed_samples),
         "num_track1": sum(1 for e in entries if e["track"] == "causal_prevention"),
         "num_track2": sum(1 for e in entries if e["track"] == "inplace_recovery"),
-        "all_style_validated": True,
+        "all_style_validated": len(failed_samples) == 0,
         "all_contexts_verified": all(bool(e["causal_visual_context_spec"].get("verified")) for e in entries),
         "total_wall_sec": round(time.perf_counter() - t0, 2),
         "samples": entries,
+        "failed_samples": failed_samples,
     }
     out_path = rua_output_dir / "think_index.json"
-    out_path.write_text(json.dumps(index_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[ThinkSynth DONE] Wrote {len(entries)} samples -> {out_path} in {index_payload['total_wall_sec']}s", flush=True)
+    _atomic_write_text(out_path, json.dumps(index_payload, indent=2, ensure_ascii=False))
+    print(f"[ThinkSynth DONE] Wrote {len(entries)} samples (failed={len(failed_samples)}) -> {out_path} in {index_payload['total_wall_sec']}s", flush=True)
     return index_payload
 
 

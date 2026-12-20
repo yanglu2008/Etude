@@ -18,7 +18,63 @@ import imageio.v2 as imageio
 import numpy as np
 import torch
 
+from .scene_introspect import _extract_contacts_by_identity, get_scene_state_summary, grasp_status
 from .sim_harness import PrivilegedSimHarness, build_primitive_action
+
+
+def _pass2_settle_diagnostics(harness: PrivilegedSimHarness, settle_steps: int = 50) -> Dict[str, Any]:
+    """After recording ends, let the scene settle and report whether success is stable and grippers are clear.
+
+    Runs strictly after frame capture so recorded frame / tensor counts are unchanged.
+    """
+    env = harness.task_env
+    out: Dict[str, Any] = {}
+    try:
+        robot = env.robot
+        entities = []
+        for attr in ("left_entity", "right_entity"):
+            ent = getattr(robot, attr, None)
+            if ent is not None and all(ent is not e for e in entities):
+                entities.append(ent)
+        qf_fn = getattr(robot, "_entity_qf", None)
+        for _ in range(int(settle_steps)):
+            if qf_fn is not None:
+                for ent in entities:
+                    qf_fn(ent)
+            env.scene.step()
+        contacts, _ = _extract_contacts_by_identity(env, harness.objects)
+        still_grasped = sorted(
+            f"{oid}:{arm}"
+            for oid in harness.objects
+            for arm in ("left", "right")
+            if grasp_status(env, harness.objects, oid, arm, contacts=contacts)["grasped"]
+        )
+        summary = get_scene_state_summary(env, harness.objects, harness.init_refs)
+        out["pass2_settled_success"] = bool(summary["check_success"] and not still_grasped)
+        out["pass2_grippers_clear"] = bool(summary.get("grippers_clear_of_objects", False))
+        out["pass2_final_state"] = {
+            "check_success_after_settle": bool(summary["check_success"]),
+            "objects_still_grasped": still_grasped,
+            "active_contacts": summary.get("active_contacts", []),
+            "objects": {
+                oid: {
+                    "pose_xyz_wxyz": o.get("pose_xyz_wxyz"),
+                    "up_z_vs_init": o.get("up_z_vs_init"),
+                    "contacts": o.get("contacts"),
+                }
+                for oid, o in summary.get("objects", {}).items()
+            },
+            "settle_steps": int(settle_steps),
+        }
+    except Exception as exc:  # diagnostics must never break recording
+        out.setdefault("pass2_settled_success", False)
+        out.setdefault("pass2_grippers_clear", False)
+        out["pass2_final_state"] = {"error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        # The live scene now differs from the Pass-1 clean prefix; force a rebuild before any further action.
+        harness._contact_cache_dirty = True
+        harness._settled_cache = None
+    return out
 
 
 def _get_robot_arm_joint_limits(task_env: Any) -> Tuple[np.ndarray, np.ndarray]:
@@ -130,6 +186,7 @@ def record_clean_pass(
         paths_consumed_ok,
     ) = _execute_pass2_once()
 
+    settle_info = _pass2_settle_diagnostics(harness)
     # 4. Build VLAct-aligned observation.state & action tensors
     num_frames = len(joint_vectors)
     if num_frames >= 2:
@@ -198,6 +255,7 @@ def record_clean_pass(
             "clean_tool_trace": harness.get_clean_tool_trace(),
             "pass2_plan_success": pass2_plan_success,
             "pass2_check_success": pass2_check_success,
+            **settle_info,
             "metadata": metadata or {},
         }
         torch.save(payload, save_traj_path)
@@ -220,6 +278,7 @@ def record_clean_pass(
         "record_sec": round(time.perf_counter() - t0, 3),
         "saved_traj_path": saved_traj_str,
         "head_frames": head_frames,
+        **settle_info,
     }
 
 

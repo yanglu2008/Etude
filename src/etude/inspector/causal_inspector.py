@@ -6,6 +6,7 @@ import argparse
 import base64
 import io
 import json
+import re
 import shutil
 import textwrap
 import time
@@ -60,11 +61,11 @@ You MUST produce BOTH independent tracks cleanly—NEVER conflate "whether a dro
 2. **Track 2 — `recovery_path` (DECOUPLED in-place assessment ONLY of the `t_now` frame)**:
    - Judge ONLY the physical geometry and kinematics visible AT `t_now` (ignoring whether a failure or drop happened earlier):
      - `"recoverable"`: At `t_now`, the target object(s) remain inside the reachable open workspace in a normal, stable pose with clear approach space and no severe obstruction, so an expert planner can directly take over and complete the task in-place.
-     - `"uncertain"`: At `t_now`, the target object(s) still lie within the reachable workspace, but exhibit tipping/abnormal orientation, noticeable displacement, partial occlusion, or tight proximity to fixtures/obstacles, so whether in-place recovery succeeds requires downstream physical planner verification.
-     - `"unrecoverable"`: At `t_now`, the target object(s) have fallen off or been pushed against the far table border/boundary, moved out of reachable workspace or out of camera view, or entered an inverted/wedged dead-end configuration lacking safe gripper approach clearance (downstream planner skips in-place recovery).
+     - `"uncertain"`: At `t_now`, the target object(s) still remain on or against the tabletop, including cases with tipping/abnormal orientation, inverted/upside-down poses, noticeable displacement, proximity to or contact with the far table border, partial cropping at the camera image edge, partial occlusion, or tight proximity/wedging next to fixtures/obstacles, so whether in-place recovery succeeds requires downstream privileged planner verification.
+     - `"unrecoverable"`: At `t_now`, the target object(s) have physically fallen OFF the table, are completely absent from the tabletop, or are irreversibly trapped inside a closed fixture with zero possible gripper clearance (downstream planner skips in-place recovery). Do NOT label an object merely tipped, inverted, partially cropped, or resting near the far table edge as `"unrecoverable"` — use `"uncertain"` instead.
    - `t_recovery`: MUST equal `t_now`.
-   - `recovery_rationale`: 1–2 restrained sentences describing ONLY what is visually observable at `t_now` (no speculation).
-   - `recovery_think`: If `recovery_feasibility` is `"recoverable"` or `"uncertain"`, output a concise in-place recovery diagnosis and action direction grounded in `t_now`; if `"unrecoverable"`, output `null`."""
+   - `recovery_rationale`: 1–2 restrained sentences describing ONLY what is visually observable at `t_now` (no speculation). If an object is small, cylindrical, partially cropped, or visually ambiguous in pose, state `"orientation uncertain"` rather than guessing `"upright"` or `"tipped"`.
+   - `recovery_think`: If `recovery_feasibility` is `"recoverable"` or `"uncertain"`, output a concise in-place recovery diagnosis and action direction grounded in `t_now` (do not assume or suggest camera repositioning); if `"unrecoverable"`, output `null`."""
 
 
 TOOL_SCHEMAS = [
@@ -345,6 +346,53 @@ def _read_diagnosis_path(value: Any) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _has_unnegated_match(text: str, pattern: str) -> bool:
+    negations = ("not ", "no longer ", "non-", "isn't ", "isnt ", "neither ", "nor ", "rather than ", "instead of ")
+    for m in re.finditer(pattern, text, flags=re.IGNORECASE):
+        prefix = text[max(0, m.start() - 18) : m.start()]
+        if not any(prefix.endswith(neg) for neg in negations):
+            return True
+    return False
+
+
+def _orientation_consistency_check(
+    recovery: Dict[str, Any], state_summary: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Offline diagnostic comparing `recovery_rationale` orientation claims against privileged `up_z_at_t_now`."""
+    rationale = str(recovery.get("recovery_rationale") or "").lower()
+    objects = state_summary.get("objects") or {}
+    if not rationale or not objects:
+        return {"orientation_consistent_with_state": True, "orientation_contradictions": []}
+    moved = {
+        name: info
+        for name, info in objects.items()
+        if float(info.get("delta_xyz_norm", 0.0) or 0.0) > 0.02
+    }
+    pool = moved or objects
+    ups = [
+        (name, float(info["up_z_at_t_now"]))
+        for name, info in pool.items()
+        if info.get("up_z_at_t_now") is not None
+    ]
+    if not ups:
+        return {"orientation_consistent_with_state": True, "orientation_contradictions": []}
+
+    contradictions: List[str] = []
+    up_desc = ", ".join(f"{name}={val:.3f}" for name, val in ups)
+    if _has_unnegated_match(rationale, r"\b(?:upright|standing)\b") and all(val < 0.5 for _, val in ups):
+        contradictions.append(f"rationale claims upright/standing, but moved object up_z ({up_desc}) < 0.5")
+    if _has_unnegated_match(
+        rationale, r"\b(?:tipped(?:\s+over)?|on its side|lying on (?:its )?side|knocked over|side-lying)\b"
+    ) and all(val >= 0.85 for _, val in ups):
+        contradictions.append(f"rationale claims tipped/on-side, but moved object up_z ({up_desc}) >= 0.85")
+    if _has_unnegated_match(rationale, r"\b(?:upside[- ]down|inverted)\b") and all(val > -0.2 for _, val in ups):
+        contradictions.append(f"rationale claims inverted/upside-down, but moved object up_z ({up_desc}) > -0.2")
+    return {
+        "orientation_consistent_with_state": len(contradictions) == 0,
+        "orientation_contradictions": contradictions,
+    }
+
+
 def _diagnosis_checks(
     causal: Dict[str, Any], recovery: Dict[str, Any], t_now: int,
     inspected_steps: set[int], queried_windows: List[Dict[str, Any]],
@@ -405,13 +453,14 @@ class CausalInspectorHarness:
         self,
         messages: List[Dict[str, Any]],
         tools: List[Dict[str, Any]],
+        tool_choice: str = "auto",
     ) -> Tuple[Dict[str, Any], float]:
         """Streaming OpenAI-compatible chat completion supporting reasoning_content + native tool_calls."""
         payload = {
             "model": self.model,
             "messages": messages,
             "tools": tools,
-            "tool_choice": "auto",
+            "tool_choice": tool_choice,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
             "stream": True,
@@ -441,6 +490,7 @@ class CausalInspectorHarness:
                     tc_by_idx: Dict[int, Dict[str, Any]] = {}
                     finish_reason: Optional[str] = None
                     usage: Dict[str, Any] = {}
+                    saw_sse_data = False
 
                     for raw_line in resp.iter_lines(decode_unicode=True):
                         if not raw_line:
@@ -448,10 +498,13 @@ class CausalInspectorHarness:
                         line = raw_line.strip()
                         if not line.startswith("data:"):
                             continue
+                        saw_sse_data = True
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
                             break
                         chunk = json.loads(data_str)
+                        if chunk.get("error"):
+                            raise RuntimeError(f"Model gateway stream error: {str(chunk['error'])[:200]}")
                         if chunk.get("usage"):
                             usage = chunk["usage"]
                         choices = chunk.get("choices") or []
@@ -481,6 +534,8 @@ class CausalInspectorHarness:
 
                 latency = time.perf_counter() - t0
                 tool_calls = [tc_by_idx[i] for i in sorted(tc_by_idx.keys())]
+                if not saw_sse_data or (not content_parts and not reasoning_parts and not tool_calls and finish_reason is None):
+                    raise RuntimeError("Empty or non-SSE 200 response from model gateway")
                 return (
                     {
                         "content": "".join(content_parts) or None,
@@ -492,13 +547,24 @@ class CausalInspectorHarness:
                     latency,
                 )
             except Exception as exc:
+                if (
+                    isinstance(exc, requests.HTTPError)
+                    and exc.response is not None
+                    and 400 <= exc.response.status_code < 500
+                    and exc.response.status_code != 429
+                ):
+                    raise
                 last_err = exc
-                wait = max(getattr(exc, "retry_after_s", 0.0), min(15.0, 2.5 * attempt))
+                retry_after = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+                if retry_after > 300.0:
+                    raise RuntimeError(f"VLM gateway retry_after_s={retry_after:.0f}s exceeds 300s cap") from exc
+                wait = min(300.0, max(retry_after, min(15.0, 2.5 * attempt)))
                 print(
                     f"  [API retry {attempt}/{self.max_retries}] model={self.model} err={exc} (sleep {wait:.1f}s)",
                     flush=True,
                 )
-                time.sleep(wait)
+                if attempt < self.max_retries:
+                    time.sleep(wait)
         raise RuntimeError(f"VLM API failed after {self.max_retries} attempts: {last_err}")
 
     def inspect_episode(self, episode_dir: Path, out_dir: Path) -> Dict[str, Any]:
@@ -545,6 +611,8 @@ class CausalInspectorHarness:
         queries_used = 0
         post_budget_turns = 0
         over_budget_interceptions = 0
+        consecutive_length_trunc = 0
+        truncated_turns = 0
         submitted_payload: Optional[Dict[str, Any]] = None
         attempted_payload: Optional[Dict[str, Any]] = None
         total_tokens = {"prompt": 0, "completion": 0, "total": 0}
@@ -554,7 +622,8 @@ class CausalInspectorHarness:
         for turn_idx in range(1, max_loop_turns + 1):
             # After budget exhausted, keep full tools registered so we can gently intercept if model tries again,
             # OR enforce fallback counter.
-            resp, latency = self._call_chat_stream(messages, TOOL_SCHEMAS)
+            tool_choice = "required" if consecutive_length_trunc else "auto"
+            resp, latency = self._call_chat_stream(messages, TOOL_SCHEMAS, tool_choice=tool_choice)
             total_latency_sec += latency
             usage = resp.get("usage") or {}
             total_tokens["prompt"] += int(usage.get("prompt_tokens", 0) or 0)
@@ -562,20 +631,45 @@ class CausalInspectorHarness:
             total_tokens["total"] += int(usage.get("total_tokens", 0) or 0)
 
             tool_calls = resp.get("tool_calls") or []
-            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": resp.get("content")}
-            if tool_calls:
-                assistant_msg["tool_calls"] = tool_calls
-            messages.append(assistant_msg)
-
+            fin_reason = resp.get("finish_reason")
             turn_record: Dict[str, Any] = {
                 "turn": turn_idx,
                 "latency_sec": round(latency, 3),
-                "finish_reason": resp.get("finish_reason"),
+                "finish_reason": fin_reason,
                 "usage": usage,
+                "tool_choice": tool_choice,
                 "reasoning_content": resp.get("reasoning_content"),
                 "content": resp.get("content"),
                 "tool_calls": [],
             }
+
+            if fin_reason == "length":
+                truncated_turns += 1
+                consecutive_length_trunc += 1
+                nudge = (
+                    f"Your previous response hit the token limit before completing a tool call. "
+                    f"Keep reasoning to 2–3 short sentences and immediately call one tool "
+                    f"(`inspect_frames`, `inspect_actions`, or `submit_diagnosis`; "
+                    f"remaining queries: {max(0, self.max_queries - queries_used)}/{self.max_queries}, t_now={db.t_now})."
+                )
+                turn_record["unexecuted_tool_calls"] = tool_calls
+                turn_record["nudge"] = nudge
+                messages.append({"role": "assistant", "content": "[Previous response was cut off before a complete tool turn.]"})
+                messages.append({"role": "user", "content": nudge})
+                trace_turns.append(turn_record)
+                if consecutive_length_trunc >= 3:
+                    break
+                continue
+
+            consecutive_length_trunc = 0
+            for index, tc in enumerate(tool_calls):
+                if not tc.get("id"):
+                    tc["id"] = f"call_{turn_idx}_{index}"
+            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": resp.get("content") or ""}
+            if tool_calls:
+                assistant_msg["content"] = resp.get("content")
+                assistant_msg["tool_calls"] = tool_calls
+            messages.append(assistant_msg)
 
             if not tool_calls:
                 # Model replied in plain text without calling a tool -> nudge it to call submit_diagnosis
@@ -594,8 +688,8 @@ class CausalInspectorHarness:
                 continue
 
             hit_budget_this_turn = False
-            for tc in tool_calls:
-                tc_id = tc.get("id") or f"call_{turn_idx}"
+            for index, tc in enumerate(tool_calls):
+                tc_id = tc.get("id") or f"call_{turn_idx}_{index}"
                 fn_name = (tc.get("function") or {}).get("name", "")
                 raw_args = (tc.get("function") or {}).get("arguments", "{}")
                 try:
@@ -624,7 +718,15 @@ class CausalInspectorHarness:
                         if missing:
                             tc_log["status"] = "validation_failed"
                             tc_log["failed_checks"] = missing
-                            content = f"Diagnosis needs revision. Failed checks: {', '.join(missing)}. Resubmit using inspected evidence at or before t_now."
+                            hints = []
+                            if "t_recovery_eq_t_now" in missing:
+                                hints.append(f"t_recovery must be integer {db.t_now}")
+                            if "t_cause_lt_t_now" in missing:
+                                hints.append(f"t_cause must be integer in [0, {max(0, db.t_now - 1)}]")
+                            if not isinstance(parsed_args.get("causal_path"), (dict, str)) or not isinstance(parsed_args.get("recovery_path"), (dict, str)):
+                                hints.append("nest fields inside `causal_path` and `recovery_path` JSON objects")
+                            hint_str = (" Hints: " + "; ".join(hints) + ".") if hints else ""
+                            content = f"Diagnosis needs revision. Failed checks: {', '.join(missing)}.{hint_str} Resubmit using inspected evidence at or before t_now={db.t_now}."
                         else:
                             tc_log["status"] = "accepted"
                             content = "Diagnosis accepted and recorded."
@@ -634,6 +736,12 @@ class CausalInspectorHarness:
                     continue
 
                 if fn_name in ("inspect_frames", "inspect_actions"):
+                    if "_parse_error" in parsed_args:
+                        err_msg = f"Invalid JSON arguments for {fn_name}: {parsed_args['_parse_error']}. Retry with valid integer parameters."
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "content": err_msg})
+                        tc_log["status"] = "invalid_args"
+                        turn_record["tool_calls"].append(tc_log)
+                        continue
                     if queries_used >= self.max_queries:
                         # Gentle over-budget interception (NEVER crash!)
                         over_budget_interceptions += 1
@@ -649,14 +757,38 @@ class CausalInspectorHarness:
                         turn_record["tool_calls"].append(tc_log)
                         continue
 
+                    try:
+                        raw_start = parsed_args.get("start_step", 0)
+                        raw_end = parsed_args.get("end_step", db.t_now)
+                        if raw_start is None or raw_end is None or isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                            raise TypeError("start_step and end_step must be integers")
+                        q_start = int(raw_start)
+                        q_end = int(raw_end)
+                        if fn_name == "inspect_frames":
+                            raw_n = parsed_args.get("num_frames", 5)
+                            if raw_n is None or isinstance(raw_n, bool):
+                                raise TypeError("num_frames must be an integer")
+                            q_extra = int(raw_n)
+                        else:
+                            raw_st = parsed_args.get("stride", 1)
+                            if raw_st is None or isinstance(raw_st, bool):
+                                raise TypeError("stride must be an integer")
+                            q_extra = int(raw_st)
+                    except (TypeError, ValueError) as exc:
+                        err_msg = f"Invalid arguments for {fn_name}: {exc}. Pass valid integer arguments."
+                        messages.append({"role": "tool", "tool_call_id": tc_id, "content": err_msg})
+                        tc_log["status"] = "invalid_args"
+                        turn_record["tool_calls"].append(tc_log)
+                        continue
+
                     queries_used += 1
                     remaining = self.max_queries - queries_used
 
                     if fn_name == "inspect_frames":
                         res = db.inspect_frames(
-                            start_step=int(parsed_args.get("start_step", 0)),
-                            end_step=int(parsed_args.get("end_step", db.t_now)),
-                            num_frames=int(parsed_args.get("num_frames", 5)),
+                            start_step=q_start,
+                            end_step=q_end,
+                            num_frames=q_extra,
                         )
                         inspected_steps.update(res["returned_steps"])
                         queried_windows.append(
@@ -698,9 +830,9 @@ class CausalInspectorHarness:
                         )
                     else:  # inspect_actions
                         res = db.inspect_actions(
-                            start_step=int(parsed_args.get("start_step", 0)),
-                            end_step=int(parsed_args.get("end_step", db.t_now)),
-                            stride=int(parsed_args.get("stride", 1)),
+                            start_step=q_start,
+                            end_step=q_end,
+                            stride=q_extra,
                         )
                         queried_windows.append(
                             {"turn": turn_idx, "tool": "inspect_actions", "range": res["effective_range"], "stride": res["effective_stride"]}
@@ -749,6 +881,7 @@ class CausalInspectorHarness:
             "max_tokens": self.max_tokens,
             "max_queries": self.max_queries,
             "queries_used": queries_used,
+            "truncated_turns": truncated_turns,
             "over_budget_interceptions": over_budget_interceptions,
             "t_stall": db.t_stall,
             "t_now": db.t_now,
@@ -768,6 +901,7 @@ class CausalInspectorHarness:
         cp = _read_diagnosis_path(payload.get("causal_path"))
         rp = _read_diagnosis_path(payload.get("recovery_path"))
         checks = _diagnosis_checks(cp, rp, db.t_now, inspected_steps, queried_windows)
+        orient_diag = _orientation_consistency_check(rp, state_summary)
 
         parsed_record = {
             "episode_name": db.episode_name,
@@ -779,6 +913,7 @@ class CausalInspectorHarness:
             "trigger_reason": db.trigger_reason,
             "queries_used": queries_used,
             "max_queries": self.max_queries,
+            "truncated_turns": truncated_turns,
             "over_budget_interceptions": over_budget_interceptions,
             "queried_windows": queried_windows,
             "inspected_steps_count": len(inspected_steps),
@@ -790,6 +925,7 @@ class CausalInspectorHarness:
             "_validation": {
                 "submitted": attempted_payload is not None,
                 **checks,
+                **orient_diag,
                 "all_valid": submitted_payload is not None and all(checks.values()),
             },
         }
