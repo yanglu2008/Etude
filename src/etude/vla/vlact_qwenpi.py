@@ -14,6 +14,11 @@ from omegaconf import OmegaConf
 from PIL import Image
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from etude.vla_train.just_causal.common.tokens import (
+    format_instruction_with_frequency,
+    resolve_vlact_checkpoint_profile,
+)
+
 # RoboTwin/LeRobot order: [L_arm(0..5), L_grip(6), R_arm(7..12), R_grip(13)]
 # VLAct Agilex order:     [L_arm(0..5), R_arm(6..11), L_grip(12), R_grip(13)]
 VLACT_TO_LEROBOT = [0, 1, 2, 3, 4, 5, 12, 6, 7, 8, 9, 10, 11, 13]
@@ -64,9 +69,11 @@ class VLActQwenPIPolicy:
         unnorm_key = next(iter(stats_all.keys()))
         self.action_stats = stats_all[unnorm_key]["action"]
 
-        # Determine wrap vs min_max action normalization from config data_mix
+        # Determine wrap vs min_max action normalization and unified_norm frequency from config
+        self.profile = resolve_vlact_checkpoint_profile(self.ckpt_dir)
         data_mix = str(cfg.datasets.vla_data.get("data_mix", "")).lower()
         self.joint_unnorm_mode = "wrap" if "wrap" in data_mix else "stats"
+        self.control_frequency = self.profile.control_frequency
 
         buckets = cfg.datasets.vla_data.get("image_size_buckets", None)
         self.image_size_buckets: List[Tuple[int, int]] = (
@@ -173,9 +180,10 @@ class VLActQwenPIPolicy:
             pooled_emb: `(1, 2560)` float32 masked mean-pooled VLM last hidden state (for ProgressHead).
         """
         pil_imgs = [self._resize_to_pil(im) for im in images_rgb]
+        eff_instruction = format_instruction_with_frequency(str(instruction), control_frequency=self.control_frequency)
         last_hidden, prefix_hidden, qwen_inputs = self.model._encode_qwen_hidden(
             batch_images=[pil_imgs],
-            instructions=[str(instruction)],
+            instructions=[eff_instruction],
         )
 
         # Masked mean-pool over valid non-padding tokens -> (1, 2560) float32

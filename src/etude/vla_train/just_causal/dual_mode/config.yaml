@@ -1,0 +1,75 @@
+# Variant 4: Zero-Degradation Dual-Mode Isolated VLA (`dual_mode`)
+# - Normal path (`mode == "action"`): 100% frozen Base VLM (`disable_adapter()`) + 100% frozen Base Action
+#   Expert (`rescue_expert_lora_disabled`), NO `<|action_start|>` suffix -> bit-exact parity with Base VLA.
+# - Rescue path (`think_trigger` / `think_persist`): Rescue VLM LoRA + Rescue Action Expert LoRA +
+#   bounded ThinkElapsedEncoder (`max_norm: 0.5`), trained ONLY on active non-stationary rescue frames.
+# - ProprioTriggerRouter: frozen Base VLM features + 14-D robot qpos/Δqpos with validation FPR<=3% calibration
+#   and dynamic early-exit back to Base VLA (`continue_prob < exit_threshold`) + tight 16-step rescue chunks.
+
+seed: 42
+mode: dual_mode
+
+model:
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.05
+  expert_lora_r: 32
+  expert_lora_alpha: 64
+  expert_lora_dropout: 0.05
+  freeze_vision_encoder: true
+  gradient_checkpointing: true
+  ntp_loss_weight: 0.5
+  router_loss_weight: 1.0
+  elapsed_max_norm: 0.5
+  freeze_think_elapsed: false
+  router_hidden_dim: 512
+  router_dropout: 0.1
+  router_focal_gamma: 1.5
+  router_fp_weight: 2.5
+  router_continue_weight: 0.5
+
+data:
+  action_horizon: 32
+  trigger_window: 16
+  persist_extra_chunks: 2       # max active rescue coverage: 3 chunks = 96 steps (dynamic exit ends earlier)
+  trim_rescue_tail: true        # exclude stationary padded tail frames on short (<128) rescues
+  prev_qpos_stride: 16          # Δqpos lookback stride matching rescue_exec_steps=16
+  use_descriptive_think: false
+  task_balanced: true
+  sample_trigger_ratio: 0.30    # active rescue onset (trains Rescue Policy + Router pos)
+  sample_persist_ratio: 0.35    # active rescue continuation (trains Rescue Policy + Router continue=1)
+  sample_rescue_action_ratio: 0.25  # of remaining 35%: ~9% post-rescue exit (continue=0), ~26% base neg (trigger=0)
+
+train:
+  batch_size: 4
+  grad_accum: 4
+  num_workers: 4
+  max_steps: 1000
+  warmup_steps: 50
+  think_trigger_weight: 2.5
+  action_start_weight: 1.0
+  vqa_loss_weight: 0.05
+  lr_lora: 4.0e-5
+  lr_expert_lora: 1.0e-4
+  lr_router: 2.0e-4
+  lr_lm_head: 1.0e-4
+  lr_embed: 5.0e-5
+  lr_action_expert: 5.0e-5
+  lr_think_elapsed: 1.0e-4
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  log_every: 20
+  eval_every: 100
+  save_every: 250
+
+inference:
+  think_threshold: null         # null => automatically uses checkpoint meta `calibrated_think_threshold`
+  target_max_fpr: 0.03          # enforce <=3% false positive rate on validation base_success frames
+  min_calibrated_threshold: 0.35
+  max_calibrated_threshold: 0.95
+  exit_threshold: 0.45          # hand control back to frozen Base VLA once continue_prob < 0.45
+  max_think_tokens: 80
+  rescue_exec_steps: 16         # 2x tighter closed-loop visual feedback during corrective alignment
+  min_persist_steps: 16         # allow dynamic early exit after first 16-step rescue chunk
+  max_persist_steps: 96         # hard safety ceiling before returning to frozen Base VLA
+  cooldown_steps: 32            # brief cooldown after returning to Base VLA to prevent re-trigger loops

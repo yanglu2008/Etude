@@ -29,8 +29,10 @@ from .backbone import (
     DEFAULT_VLACT_ROOT,
     apply_route_b_lora,
     configure_vlm_gradient_checkpointing,
+    device_autocast,
     load_base_qwen_pi_v4,
     load_trainable_checkpoint,
+    resolve_inference_config,
 )
 from .dataset import CausalBatchCollator, CausalVLADataset
 from .tokens import ACTION_START_TOKEN_ID, THINK_START_TOKEN_ID
@@ -58,40 +60,77 @@ def _load_variant_model(
         attn_implementation=attn_implementation,
     )
     use_lm = mode != "pure_distillation"
-    apply_route_b_lora(
-        qpi,
-        lora_r=int(m_cfg.get("lora_r", 32)),
-        lora_alpha=int(m_cfg.get("lora_alpha", 64)),
-        lora_dropout=float(m_cfg.get("lora_dropout", 0.05)),
-        unfreeze_lm_head=use_lm,
-        train_routing_embed_rows=use_lm,
-        freeze_vision_encoder=True,
-        freeze_action_expert=False,
-        enable_gradient_checkpointing=False,
-    )
-    if mode == "pure_distillation":
-        from etude.vla_train.just_causal.pure_distillation.model import PureDistillationVLA
+    if mode == "dual_mode":
+        from etude.vla_train.just_causal.dual_mode.expert_lora import (
+            apply_dual_mode_vlm_lora,
+            attach_rescue_expert_lora,
+        )
+        from etude.vla_train.just_causal.dual_mode.model import DualModeCausalVLA
 
-        model = PureDistillationVLA(qpi)
-    elif mode == "single_step_think":
-        from etude.vla_train.just_causal.single_step_think.model import SingleStepCausalVLA
-
-        model = SingleStepCausalVLA(qpi, ntp_loss_weight=float(m_cfg.get("ntp_loss_weight", 0.5)))
-    elif mode == "persistent_think":
-        from etude.vla_train.just_causal.persistent_think.model import PersistentCausalVLA
-
-        model = PersistentCausalVLA(
+        apply_dual_mode_vlm_lora(
+            qpi,
+            lora_r=int(m_cfg.get("lora_r", 32)),
+            lora_alpha=int(m_cfg.get("lora_alpha", 64)),
+            lora_dropout=float(m_cfg.get("lora_dropout", 0.05)),
+            unfreeze_lm_head=True,
+            train_routing_embed_rows=True,
+            freeze_vision_encoder=True,
+            enable_gradient_checkpointing=False,
+        )
+        attach_rescue_expert_lora(
+            qpi,
+            r=int(m_cfg.get("expert_lora_r", m_cfg.get("lora_r", 32))),
+            alpha=int(m_cfg.get("expert_lora_alpha", m_cfg.get("lora_alpha", 64))),
+            dropout=float(m_cfg.get("expert_lora_dropout", m_cfg.get("lora_dropout", 0.05))),
+        )
+        model = DualModeCausalVLA(
             qpi,
             ntp_loss_weight=float(m_cfg.get("ntp_loss_weight", 0.5)),
-            elapsed_max_norm=float(m_cfg.get("elapsed_max_norm", 0.0)),
+            router_loss_weight=float(m_cfg.get("router_loss_weight", 1.0)),
+            elapsed_max_norm=float(m_cfg.get("elapsed_max_norm", 0.5)),
             freeze_think_elapsed=bool(m_cfg.get("freeze_think_elapsed", False)),
+            router_hidden_dim=int(m_cfg.get("router_hidden_dim", 512)),
+            router_dropout=float(m_cfg.get("router_dropout", 0.1)),
+            router_focal_gamma=float(m_cfg.get("router_focal_gamma", 1.5)),
+            router_fp_weight=float(m_cfg.get("router_fp_weight", 2.5)),
+            router_continue_weight=float(m_cfg.get("router_continue_weight", 0.5)),
         )
     else:
-        raise ValueError(f"Unsupported mode: {mode}")
+        apply_route_b_lora(
+            qpi,
+            lora_r=int(m_cfg.get("lora_r", 32)),
+            lora_alpha=int(m_cfg.get("lora_alpha", 64)),
+            lora_dropout=float(m_cfg.get("lora_dropout", 0.05)),
+            unfreeze_lm_head=use_lm,
+            train_routing_embed_rows=use_lm,
+            freeze_vision_encoder=True,
+            freeze_action_expert=False,
+            enable_gradient_checkpointing=False,
+        )
+        if mode == "pure_distillation":
+            from etude.vla_train.just_causal.pure_distillation.model import PureDistillationVLA
+
+            model = PureDistillationVLA(qpi)
+        elif mode == "single_step_think":
+            from etude.vla_train.just_causal.single_step_think.model import SingleStepCausalVLA
+
+            model = SingleStepCausalVLA(qpi, ntp_loss_weight=float(m_cfg.get("ntp_loss_weight", 0.5)))
+        elif mode == "persistent_think":
+            from etude.vla_train.just_causal.persistent_think.model import PersistentCausalVLA
+
+            model = PersistentCausalVLA(
+                qpi,
+                ntp_loss_weight=float(m_cfg.get("ntp_loss_weight", 0.5)),
+                elapsed_max_norm=float(m_cfg.get("elapsed_max_norm", 0.0)),
+                freeze_think_elapsed=bool(m_cfg.get("freeze_think_elapsed", False)),
+            )
+        else:
+            raise ValueError(f"Unsupported mode: {mode}")
 
     load_trainable_checkpoint(model, trained_ckpt, strict_keys=False)
     configure_vlm_gradient_checkpointing(qpi, enabled=False)
-    model = model.to(device=device, dtype=torch.bfloat16).eval()
+    target_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    model = model.to(device=device, dtype=target_dtype).eval()
     return model, qpi.qwen_vl_interface.processor
 
 
@@ -117,16 +156,15 @@ def run_diagnostics(
     mode: str,
     trained_ckpt: Path,
     manifest_path: Path,
-    config_path: Path,
+    config_path: Optional[Path],
     output_json: Path,
     device_str: str = "cuda:0",
     max_per_bucket: int = 80,
     seed: int = 42,
 ) -> Dict[str, Any]:
     torch.manual_seed(int(seed))
-    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
-    if "config" in cfg and isinstance(cfg["config"], dict):
-        cfg = cfg["config"]
+    default_cfg = Path(__file__).resolve().parents[1] / mode / "config.yaml"
+    cfg, _ckpt_meta = resolve_inference_config(trained_ckpt, config_path, default_cfg)
     device = torch.device(device_str)
     model, processor = _load_variant_model(
         mode=mode,
@@ -184,7 +222,7 @@ def run_diagnostics(
         for batch in loader:
             bsz = int(batch["actions"].shape[0])
             b_dev = {k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with device_autocast(device, torch.bfloat16):
                 out = model(b_dev)
             act_v = float(out["action_loss"].item())
             s_act_sum += act_v * bsz
@@ -194,8 +232,9 @@ def run_diagnostics(
                 s_ntp_sum += ntp_v * bsz
                 s_ntp_n += bsz
             for ck, cv in (out.get("routing_counts") or {}).items():
-                s_counts[ck] += int(cv)
-                overall_counts[ck] += int(cv)
+                if ck in s_counts:
+                    s_counts[ck] += int(cv)
+                    overall_counts[ck] += int(cv)
 
         overall_action_sum += s_act_sum
         overall_action_n += s_n
@@ -305,13 +344,39 @@ def run_diagnostics(
                     return_dict=True,
                     return_tensors="pt",
                 ).to(device)
-                _, pred_mode, think_txt, _, think_prob = decode_kv_cached_suffix(
-                    vlm=vlm,
-                    user_enc=enc,
-                    tokenizer=processor.tokenizer,
-                    think_threshold=None,
-                    max_think_tokens=80,
-                )
+                if mode == "dual_mode":
+                    from etude.vla_train.just_causal.dual_mode.policy import _decode_rescue_think_only
+
+                    _, h_mean, h_last = model.extract_base_vlm_features(
+                        user_input_ids=enc["input_ids"],
+                        user_attention_mask=enc["attention_mask"],
+                        pixel_values=enc.get("pixel_values"),
+                        image_grid_thw=enc.get("image_grid_thw"),
+                    )
+                    q_t = torch.as_tensor(item["qpos"], device=device, dtype=torch.float32).unsqueeze(0)
+                    pq_t = torch.as_tensor(item["prev_qpos"], device=device, dtype=torch.float32).unsqueeze(0)
+                    r_out = model.router(h_mean, h_last, qpos=q_t, prev_qpos=pq_t)
+                    think_prob = float(r_out["trigger_prob"][0].item())
+                    cal_thr = float(_ckpt_meta.get("calibrated_think_threshold", 0.5))
+                    if think_prob >= cal_thr:
+                        _, think_txt, _ = _decode_rescue_think_only(
+                            vlm=vlm,
+                            user_enc=enc,
+                            tokenizer=processor.tokenizer,
+                            max_think_tokens=80,
+                        )
+                        pred_mode = "think_trigger"
+                    else:
+                        pred_mode = "action"
+                        think_txt = ""
+                else:
+                    _, pred_mode, think_txt, _, think_prob = decode_kv_cached_suffix(
+                        vlm=vlm,
+                        user_enc=enc,
+                        tokenizer=processor.tokenizer,
+                        think_threshold=None,
+                        max_think_tokens=80,
+                    )
                 ep = val_ds.episodes[val_ds.index[idx]["ep_idx"]]
                 gen_probes[probe_kind].append(
                     {
@@ -379,10 +444,15 @@ def run_diagnostics(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run full validation & generation diagnostics on a trained checkpoint.")
-    parser.add_argument("--mode", type=str, required=True, choices=["pure_distillation", "single_step_think", "persistent_think"])
+    parser.add_argument(
+        "--mode",
+        type=str,
+        required=True,
+        choices=["pure_distillation", "single_step_think", "persistent_think", "dual_mode"],
+    )
     parser.add_argument("--ckpt", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, required=True)
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--max-per-bucket", type=int, default=80)

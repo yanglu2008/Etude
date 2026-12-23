@@ -16,16 +16,17 @@ from etude.vla_train.just_causal.common.backbone import (
     DEFAULT_EXPERT_CONFIG,
     DEFAULT_VLACT_ROOT,
     apply_route_b_lora,
+    device_autocast,
     expert_forward_masked,
     load_base_qwen_pi_v4,
     load_trainable_checkpoint,
+    resolve_inference_config,
 )
 from etude.vla_train.just_causal.common.tokens import (
-    DEFAULT_COT_PROMPT,
-    DEFAULT_IMAGE_BUCKETS,
     format_vla_prompt,
     resize_rgb_to_bucket,
-    vlact_wrap_to_robotwin_actions,
+    resolve_vlact_checkpoint_profile,
+    vlact_to_robotwin_actions,
 )
 from .model import PureDistillationVLA
 
@@ -46,9 +47,10 @@ class PureDistillationPolicy:
         device: str = "cuda:0",
         attn_implementation: Optional[str] = None,
     ) -> None:
-        cfg_path = config_path or DEFAULT_CONFIG_PATH
-        cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
+        cfg, _ckpt_meta = resolve_inference_config(trained_ckpt, config_path, DEFAULT_CONFIG_PATH)
         m_cfg = cfg.get("model", {})
+        self.cfg = cfg
+        self.ckpt_profile = resolve_vlact_checkpoint_profile(ckpt_dir)
         self.device = torch.device(device)
 
         qpi, _ = load_base_qwen_pi_v4(
@@ -86,14 +88,23 @@ class PureDistillationPolicy:
         *,
         exec_steps: int = 32,
         forced_think_override: Optional[str] = None,
+        qpos: Optional[np.ndarray] = None,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
-        del exec_steps, forced_think_override
+        del exec_steps, forced_think_override, qpos, kwargs
         t0 = time.perf_counter()
         qpi = self.model.qwen_pi
         vlm = qpi.qwen_vl_interface.model
 
-        pil_imgs = [resize_rgb_to_bucket(im, DEFAULT_IMAGE_BUCKETS) for im in images_rgb]
-        prompt = format_vla_prompt(instruction, DEFAULT_COT_PROMPT)
+        pil_imgs = [
+            resize_rgb_to_bucket(im, self.ckpt_profile.image_buckets, self.ckpt_profile.image_size)
+            for im in images_rgb
+        ]
+        prompt = format_vla_prompt(
+            instruction,
+            self.ckpt_profile.cot_prompt,
+            control_frequency=self.ckpt_profile.control_frequency,
+        )
         msg = [{"role": "user", "content": [{"type": "image", "image": im} for im in pil_imgs] + [{"type": "text", "text": prompt}]}]
         enc = self.processor.apply_chat_template(
             [msg],
@@ -104,14 +115,14 @@ class PureDistillationPolicy:
             return_tensors="pt",
         ).to(self.device)
 
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with device_autocast(self.device, torch.bfloat16):
             vlm_out = vlm(**enc, output_attentions=False, output_hidden_states=True, return_dict=True)
         last_hidden = vlm_out.hidden_states[-1]
         proj_dtype = next((p.dtype for p in qpi.prefix_proj.parameters()), last_hidden.dtype)
         prefix_hidden = qpi.prefix_proj(last_hidden.to(dtype=proj_dtype))
         prefix_mask = enc["attention_mask"].to(dtype=torch.bool)
 
-        with torch.autocast("cuda", dtype=torch.float32):
+        with device_autocast(self.device, torch.float32):
             dtype = prefix_hidden.dtype
             x_t = torch.randn(1, qpi.action_horizon, qpi.action_dim, device=self.device, dtype=dtype)
             n_steps = int(qpi.num_inference_timesteps)
@@ -122,7 +133,7 @@ class PureDistillationPolicy:
                 v_pred = expert_forward_masked(qpi, x_t, prefix_hidden, time_cond, prefix_mask=prefix_mask)
                 x_t = x_t + dt * v_pred
 
-        acts_rt = vlact_wrap_to_robotwin_actions(x_t[0].detach().float().cpu().numpy())
+        acts_rt = vlact_to_robotwin_actions(x_t[0].detach().float().cpu().numpy(), profile=self.ckpt_profile)
         return {
             "actions_robotwin": acts_rt,
             "mode": "action",

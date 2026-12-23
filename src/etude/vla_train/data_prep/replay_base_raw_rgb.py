@@ -96,12 +96,16 @@ def _replay_worker(
                     head_arr = np.empty((n_steps, th, tw, 3), dtype=np.uint8)
                     left_arr = np.empty((n_steps, th, tw, 3), dtype=np.uint8)
                     right_arr = np.empty((n_steps, th, tw, 3), dtype=np.uint8)
+                    obs_state_arr = np.empty((n_steps, actions_rt.shape[1]), dtype=np.float32)
 
                     for t in range(n_steps):
                         h_rgb, l_rgb, r_rgb = capture_3cam_rgb(task_env)
                         head_arr[t] = _resize_wh(h_rgb, target_wh)
                         left_arr[t] = _resize_wh(l_rgb, target_wh)
                         right_arr[t] = _resize_wh(r_rgb, target_wh)
+                        left_q = list(task_env.robot.get_left_arm_jointState())
+                        right_q = list(task_env.robot.get_right_arm_jointState())
+                        obs_state_arr[t] = np.asarray(left_q + right_q, dtype=np.float32)[: actions_rt.shape[1]]
                         task_env.take_action(actions_rt[t], action_type="qpos")
 
                     replay_ok = bool(task_env.eval_success or task_env.check_success())
@@ -123,6 +127,7 @@ def _replay_worker(
                         "right_rgb": right_arr,
                         "action_vlact": actions_vlact,
                         "action_robotwin": actions_rt,
+                        "obs_state_robotwin": obs_state_arr,
                         "think_sentence": None,
                         "think_variants": [],
                         "descriptive_think": None,

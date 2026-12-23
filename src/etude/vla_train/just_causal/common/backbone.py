@@ -6,6 +6,8 @@ strictly aligned with `VLAct_Qwen3PI_Robotwin_Finetune`.
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -13,10 +15,78 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import yaml
 from omegaconf import OmegaConf
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from .tokens import ACTION_START_TOKEN_ID, THINK_END_TOKEN_ID, THINK_START_TOKEN_ID
+
+
+def device_autocast(device: torch.device, dtype: torch.dtype) -> Any:
+    """Use CUDA autocast on CUDA devices and a no-op context manager on CPU (enables clean CPU unit tests)."""
+    if device.type == "cuda":
+        return torch.autocast("cuda", dtype=dtype)
+    return contextlib.nullcontext()
+
+
+def _deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def read_checkpoint_meta(ckpt_path: Optional[Path]) -> Dict[str, Any]:
+    """Read only the lightweight `meta` dictionary from a trained delta checkpoint without mutating models."""
+    if ckpt_path is None:
+        return {}
+    resolved = Path(ckpt_path).resolve()
+    if not resolved.is_file():
+        return {}
+    try:
+        payload = torch.load(resolved, map_location="cpu", weights_only=False, mmap=True)
+    except Exception:
+        payload = torch.load(resolved, map_location="cpu", weights_only=False)
+    if isinstance(payload, dict) and isinstance(payload.get("meta"), dict):
+        return copy.deepcopy(payload["meta"])
+    return {}
+
+
+def resolve_inference_config(
+    trained_ckpt: Optional[Path],
+    config_path: Optional[Path],
+    default_config_path: Path,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Resolve effective inference config with automatic checkpoint-metadata recovery.
+
+    Precedence: `default_config_path` <- `trained_ckpt['meta']['config']` <- explicit `config_path`.
+    Prevents silent fallback (e.g., `elapsed_max_norm=0.0` unbounded) when `--config` is omitted.
+    """
+    default_cfg: Dict[str, Any] = {}
+    if Path(default_config_path).is_file():
+        default_cfg = yaml.safe_load(Path(default_config_path).read_text(encoding="utf-8")) or {}
+
+    ckpt_meta = read_checkpoint_meta(trained_ckpt)
+    ckpt_cfg = ckpt_meta.get("config") if isinstance(ckpt_meta.get("config"), dict) else {}
+    merged = _deep_merge_dict(default_cfg, ckpt_cfg)
+
+    if config_path is not None:
+        explicit_cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+        if "config" in explicit_cfg and isinstance(explicit_cfg["config"], dict):
+            explicit_cfg = explicit_cfg["config"]
+        ckpt_norm = (ckpt_cfg.get("model") or {}).get("elapsed_max_norm")
+        exp_norm = (explicit_cfg.get("model") or {}).get("elapsed_max_norm")
+        if ckpt_norm is not None and exp_norm is not None and float(ckpt_norm) != float(exp_norm):
+            print(
+                f"[WARN] Explicit config elapsed_max_norm={exp_norm} overrides checkpoint meta "
+                f"elapsed_max_norm={ckpt_norm} ({trained_ckpt}).",
+                flush=True,
+            )
+        merged = _deep_merge_dict(merged, explicit_cfg)
+    return merged, ckpt_meta
 
 ETUDE_ROOT = Path(__file__).resolve().parents[5]
 DEFAULT_VLACT_ROOT = ETUDE_ROOT / "third_party/VLAct"
@@ -387,14 +457,28 @@ def apply_route_b_lora(
 def summarize_trainable_params(model: nn.Module) -> Dict[str, Any]:
     total = 0
     trainable = 0
-    by_group: Dict[str, int] = {"lora": 0, "lm_head": 0, "embed_routing": 0, "action_expert": 0, "other": 0}
+    by_group: Dict[str, int] = {
+        "lora": 0,
+        "expert_lora": 0,
+        "router": 0,
+        "lm_head": 0,
+        "embed_routing": 0,
+        "action_expert": 0,
+        "other": 0,
+    }
     for name, p in model.named_parameters():
         n = p.numel()
         total += n
         if not p.requires_grad:
             continue
         trainable += n
-        if "lora_" in name:
+        if name.startswith("router.") or ".router." in name:
+            by_group["router"] += n
+        elif ("lora_" in name) and any(
+            k in name for k in ("expert_layers", "prefix_proj", "action_in_proj", "action_out_proj")
+        ):
+            by_group["expert_lora"] += n
+        elif "lora_" in name:
             by_group["lora"] += n
         elif "lm_head" in name:
             by_group["lm_head"] += n
@@ -419,11 +503,15 @@ def build_route_b_param_groups(
     lr_embed: float = 5e-5,
     lr_action_expert: float = 3e-5,
     lr_think_elapsed: float = 1e-4,
+    lr_expert_lora: Optional[float] = None,
+    lr_router: float = 1e-4,
     weight_decay: float = 1e-4,
 ) -> List[Dict[str, Any]]:
     """Build cleanly separated optimizer parameter groups with differential learning rates."""
     buckets: Dict[str, List[nn.Parameter]] = {
         "lora": [],
+        "expert_lora": [],
+        "router": [],
         "lm_head": [],
         "embed_routing": [],
         "think_elapsed": [],
@@ -432,7 +520,13 @@ def build_route_b_param_groups(
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "lora_" in name:
+        if name.startswith("router.") or ".router." in name:
+            buckets["router"].append(p)
+        elif ("lora_" in name) and any(
+            k in name for k in ("expert_layers", "prefix_proj", "action_in_proj", "action_out_proj")
+        ):
+            buckets["expert_lora"].append(p)
+        elif "lora_" in name:
             buckets["lora"].append(p)
         elif "lm_head" in name:
             buckets["lm_head"].append(p)
@@ -443,8 +537,11 @@ def build_route_b_param_groups(
         else:
             buckets["action_expert"].append(p)
 
+    eff_exp_lora_lr = float(lr_action_expert if lr_expert_lora is None else lr_expert_lora)
     lr_map = {
         "lora": float(lr_lora),
+        "expert_lora": eff_exp_lora_lr,
+        "router": float(lr_router),
         "lm_head": float(lr_lm_head),
         "embed_routing": float(lr_embed),
         "think_elapsed": float(lr_think_elapsed),
@@ -486,7 +583,7 @@ def save_trainable_checkpoint(
     save_path: Path,
     extra_meta: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Save ONLY trainable + routing-critical weights (LoRA, untied lm_head, embed_tokens, Action Expert, think_elapsed)."""
+    """Save ONLY trainable + routing-critical weights (LoRA, router, untied lm_head, embed_tokens, Action Expert, think_elapsed)."""
     save_path = Path(save_path).resolve()
     save_path.parent.mkdir(parents=True, exist_ok=True)
     state: Dict[str, torch.Tensor] = {}
@@ -495,6 +592,7 @@ def save_trainable_checkpoint(
             key in name
             for key in (
                 "lora_",
+                "router.",
                 "lm_head",
                 "embed_tokens",
                 "expert_",

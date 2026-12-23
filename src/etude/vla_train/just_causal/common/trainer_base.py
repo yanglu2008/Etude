@@ -15,6 +15,7 @@ from transformers import get_cosine_schedule_with_warmup
 from .backbone import (
     build_route_b_param_groups,
     configure_vlm_gradient_checkpointing,
+    device_autocast,
     preinit_adamw_state,
     save_trainable_checkpoint,
     summarize_trainable_params,
@@ -91,9 +92,9 @@ def evaluate_validation(
         if bi >= int(max_batches):
             break
         batch_dev = _to_device(batch, device)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with device_autocast(device, torch.bfloat16):
             out = model(batch_dev)
-        for k in ("total_loss", "action_loss", "ntp_loss"):
+        for k in ("total_loss", "action_loss", "ntp_loss", "router_loss"):
             if k in out and isinstance(out[k], torch.Tensor):
                 sums[k] = sums.get(k, 0.0) + float(out[k].item())
                 counts[k] = counts.get(k, 0.0) + 1.0
@@ -103,17 +104,20 @@ def evaluate_validation(
         model.train()
 
     res: Dict[str, float] = {}
-    for k in ("total_loss", "action_loss", "ntp_loss"):
+    for k in ("total_loss", "action_loss", "ntp_loss", "router_loss"):
         if counts.get(k, 0.0) > 0:
             res[f"val_{k}"] = round(sums[k] / counts[k], 5)
     trig_n = sums.get("trigger_total", 0.0)
     norm_n = sums.get("normal_total", 0.0)
+    cont_n = sums.get("continue_total", 0.0)
     if trig_n > 0:
         res["val_think_recall"] = round(sums.get("trigger_correct", 0.0) / trig_n, 4)
         res["val_trigger_n"] = int(trig_n)
     if norm_n > 0:
         res["val_normal_fpr"] = round(sums.get("normal_false_think", 0.0) / norm_n, 4)
         res["val_normal_n"] = int(norm_n)
+    if cont_n > 0:
+        res["val_continue_acc"] = round(sums.get("continue_correct", 0.0) / cont_n, 4)
     return res
 
 
@@ -141,7 +145,8 @@ def run_variant_training(
     grad_ckpt = bool(cfg.get("model", {}).get("gradient_checkpointing", True))
     if hasattr(model, "qwen_pi"):
         configure_vlm_gradient_checkpointing(model.qwen_pi, enabled=grad_ckpt)
-    model = model.to(device=device, dtype=torch.bfloat16)
+    target_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    model = model.to(device=device, dtype=target_dtype)
 
     data_cfg = cfg.get("data", {})
     train_cfg = cfg.get("train", {})
@@ -163,6 +168,10 @@ def run_variant_training(
         lr_embed=float(train_cfg.get("lr_embed", 3e-5)),
         lr_action_expert=float(train_cfg.get("lr_action_expert", 3e-5)),
         lr_think_elapsed=float(train_cfg.get("lr_think_elapsed", 1e-4)),
+        lr_expert_lora=(
+            float(train_cfg["lr_expert_lora"]) if train_cfg.get("lr_expert_lora") is not None else None
+        ),
+        lr_router=float(train_cfg.get("lr_router", 1e-4)),
         weight_decay=float(train_cfg.get("weight_decay", 1e-4)),
     )
     optimizer = torch.optim.AdamW(
@@ -186,6 +195,7 @@ def run_variant_training(
                 for k in (
                     "expert_layers",
                     "expert_final_norm",
+                    "prefix_proj",
                     "action_in_proj",
                     "action_out_proj",
                     "time_mlp",
@@ -203,9 +213,8 @@ def run_variant_training(
     preload_eps = bool(data_cfg.get("preload", False))
     dedup_thresh = float(data_cfg.get("dedup_rescue_motion_thresh", 0.0))
     dedup_grip = float(data_cfg.get("dedup_rescue_grip_thresh", 0.08))
-    train_ds = CausalVLADataset(
+    ds_common_kwargs = dict(
         manifest_path=manifest_path,
-        split="train",
         mode=mode,
         action_horizon=int(data_cfg.get("action_horizon", 32)),
         trigger_window=int(data_cfg.get("trigger_window", 16)),
@@ -215,20 +224,15 @@ def run_variant_training(
         shared_cache=shared_ep_cache,
         dedup_rescue_motion_thresh=dedup_thresh,
         dedup_rescue_grip_thresh=dedup_grip,
+        prev_qpos_stride=int(data_cfg.get("prev_qpos_stride", 16)),
+        trim_rescue_tail=bool(data_cfg.get("trim_rescue_tail", mode == "dual_mode")),
     )
-    val_ds = CausalVLADataset(
-        manifest_path=manifest_path,
-        split="val",
-        mode=mode,
-        action_horizon=int(data_cfg.get("action_horizon", 32)),
-        trigger_window=int(data_cfg.get("trigger_window", 16)),
-        persist_extra_chunks=int(data_cfg.get("persist_extra_chunks", 3)),
-        use_descriptive_think=bool(data_cfg.get("use_descriptive_think", False)),
-        preload=preload_eps,
-        shared_cache=shared_ep_cache,
-        dedup_rescue_motion_thresh=dedup_thresh,
-        dedup_rescue_grip_thresh=dedup_grip,
-    )
+    if data_cfg.get("cot_prompt"):
+        ds_common_kwargs["cot_prompt"] = str(data_cfg["cot_prompt"])
+    if data_cfg.get("control_frequency") is not None:
+        ds_common_kwargs["control_frequency"] = data_cfg["control_frequency"]
+    train_ds = CausalVLADataset(split="train", **ds_common_kwargs)
+    val_ds = CausalVLADataset(split="val", **ds_common_kwargs)
     collator = CausalBatchCollator(
         processor=processor,
         mode=mode,
@@ -309,10 +313,17 @@ def run_variant_training(
     t0 = time.perf_counter()
 
     for step in range(1, max_steps + 1):
-        acc_metrics: Dict[str, float] = {"total_loss": 0.0, "action_loss": 0.0, "ntp_loss": 0.0, "vqa_loss": 0.0, "anchor_rms": 0.0}
+        acc_metrics: Dict[str, float] = {
+            "total_loss": 0.0,
+            "action_loss": 0.0,
+            "ntp_loss": 0.0,
+            "router_loss": 0.0,
+            "vqa_loss": 0.0,
+            "anchor_rms": 0.0,
+        }
         for _ in range(grad_accum):
             batch = _to_device(next(train_iter), device)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with device_autocast(device, torch.bfloat16):
                 out = model(batch)
                 loss = out["total_loss"] / float(grad_accum)
             loss.backward()
@@ -320,10 +331,12 @@ def run_variant_training(
             acc_metrics["action_loss"] += float(out["action_loss"].detach().item()) / float(grad_accum)
             if "ntp_loss" in out and isinstance(out["ntp_loss"], torch.Tensor):
                 acc_metrics["ntp_loss"] += float(out["ntp_loss"].detach().item()) / float(grad_accum)
+            if "router_loss" in out and isinstance(out["router_loss"], torch.Tensor):
+                acc_metrics["router_loss"] += float(out["router_loss"].detach().item()) / float(grad_accum)
 
         if vqa_iter is not None:
             vqa_batch = _to_device(next(vqa_iter), device)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with device_autocast(device, torch.bfloat16):
                 vqa_out = model.qwen_pi.qwen_vl_interface.model(**vqa_batch)
                 v_loss = vqa_out.loss * vqa_loss_weight
             v_loss.backward()

@@ -22,8 +22,36 @@ import torch
 
 from etude.vla_train.just_causal.common.tokens import (
     DEFAULT_IMAGE_BUCKETS,
-    robotwin_actions_to_vlact_wrap,
+    VLActCheckpointProfile,
+    resolve_vlact_checkpoint_profile,
+    robotwin_actions_to_vlact,
 )
+
+
+def _compute_active_rescue_frames(actions_vlact: np.ndarray, min_active: int = 8) -> int:
+    """Trim trailing stationary settle padding so rescue policies never train on frozen tail frames."""
+    n = int(actions_vlact.shape[0])
+    if n <= min_active:
+        return n
+    final_act = actions_vlact[-1]
+    arm_diff = np.linalg.norm(actions_vlact[:, :12] - final_act[None, :12], axis=1)
+    grip_diff = np.max(np.abs(actions_vlact[:, 12:] - final_act[None, 12:]), axis=1)
+    moving = np.where((arm_diff >= 1e-3) | (grip_diff >= 0.05))[0]
+    if moving.size == 0:
+        return min(n, max(4, min_active))
+    return int(min(n, max(min(n, min_active), int(moving[-1]) + 2)))
+
+
+def _reconstruct_obs_state(actions_rt: np.ndarray, raw_obs_state: Optional[Any] = None) -> np.ndarray:
+    """Return `(N, 14)` physical RoboTwin qpos, preferring recorded `observation.state` with shifted-action fallback."""
+    n = int(actions_rt.shape[0])
+    if raw_obs_state is not None:
+        arr = np.asarray(raw_obs_state, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] >= n and arr.shape[1] == actions_rt.shape[1]:
+            return arr[:n].copy()
+    if n <= 1:
+        return actions_rt.astype(np.float32).copy()
+    return np.concatenate([actions_rt[:1], actions_rt[:-1]], axis=0).astype(np.float32)
 
 
 def _resize_video_array(frames: np.ndarray, target_wh: Tuple[int, int] = (280, 210)) -> np.ndarray:
@@ -73,6 +101,9 @@ def _pack_rescue_episode(
     think_entry: Dict[str, Any],
     episodes_out_dir: Path,
     target_wh: Tuple[int, int] = (280, 210),
+    ckpt_profile: Optional[VLActCheckpointProfile] = None,
+    source_tag: str = "rua_causal_prevention",
+    id_prefix: str = "rua_causal",
 ) -> Optional[Dict[str, Any]]:
     traj_path = Path(think_entry["traj_path"])
     if not traj_path.is_file():
@@ -82,6 +113,15 @@ def _pack_rescue_episode(
         return None
 
     raw = torch.load(traj_path, map_location="cpu", weights_only=False)
+    if raw.get("pass2_settled_success") is False or raw.get("pass2_grippers_clear") is False:
+        print(
+            f"  [BuildDataset SKIP] {think_entry.get('episode_name')}: "
+            f"pass2_settled_success={raw.get('pass2_settled_success')} "
+            f"pass2_grippers_clear={raw.get('pass2_grippers_clear')}",
+            flush=True,
+        )
+        return None
+
     actions_rt = np.asarray(raw["action"], dtype=np.float32)  # (N, 14) LeRobot/RoboTwin order
     num_frames = int(actions_rt.shape[0])
     if num_frames < 4:
@@ -90,23 +130,27 @@ def _pack_rescue_episode(
     head = _resize_video_array(raw["head_rgb"][:num_frames], target_wh)
     left = _resize_video_array(raw["left_rgb"][:num_frames], target_wh)
     right = _resize_video_array(raw["right_rgb"][:num_frames], target_wh)
-    actions_vlact = robotwin_actions_to_vlact_wrap(actions_rt)
+    actions_vlact = robotwin_actions_to_vlact(actions_rt, profile=ckpt_profile)
+    obs_state_rt = _reconstruct_obs_state(actions_rt, raw.get("observation.state"))
+    active_rescue_frames = _compute_active_rescue_frames(actions_vlact)
 
-    ep_id = f"rua_causal__{think_entry['episode_name']}"
+    ep_id = f"{id_prefix}__{think_entry['episode_name']}"
     ep_pt = (episodes_out_dir / f"{ep_id}.pt").resolve()
     torch.save(
         {
             "episode_id": ep_id,
-            "source": "rua_causal_prevention",
+            "source": source_tag,
             "task_name": str(think_entry["task_name"]),
             "seed": int(think_entry["seed"]),
             "instruction": str(think_entry["instruction"]),
             "num_frames": num_frames,
+            "active_rescue_frames": active_rescue_frames,
             "head_rgb": head,
             "left_rgb": left,
             "right_rgb": right,
             "action_vlact": actions_vlact,
             "action_robotwin": actions_rt,
+            "obs_state_robotwin": obs_state_rt,
             "think_sentence": think_variants[0],
             "think_variants": think_variants,
             "descriptive_think": think_entry.get("descriptive_think"),
@@ -118,12 +162,13 @@ def _pack_rescue_episode(
     return {
         "episode_id": ep_id,
         "episode_pt": str(ep_pt),
-        "source": "rua_causal_prevention",
+        "source": source_tag,
         "is_rescue": True,
         "task_name": str(think_entry["task_name"]),
         "seed": int(think_entry["seed"]),
         "instruction": str(think_entry["instruction"]),
         "num_frames": num_frames,
+        "active_rescue_frames": active_rescue_frames,
         "think_sentence": think_variants[0],
         "think_variants": think_variants,
         "num_think_variants": len(think_variants),
@@ -150,6 +195,7 @@ def _pack_step1_success_episode(
     ep_dir: Path,
     episodes_out_dir: Path,
     target_wh: Tuple[int, int] = (280, 210),
+    ckpt_profile: Optional[VLActCheckpointProfile] = None,
 ) -> Optional[Dict[str, Any]]:
     trace_path = ep_dir / "replay_trace.pt"
     head_mp4 = ep_dir / "full_video.mp4"
@@ -178,7 +224,8 @@ def _pack_step1_success_episode(
     left = left[:n]
     right = right[:n]
     actions_rt = actions_rt[:n]
-    actions_vlact = robotwin_actions_to_vlact_wrap(actions_rt)
+    actions_vlact = robotwin_actions_to_vlact(actions_rt, profile=ckpt_profile)
+    obs_state_rt = _reconstruct_obs_state(actions_rt, trace.get("obs_qpos"))
 
     ep_id = f"base_success__{ep_dir.name}"
     ep_pt = (episodes_out_dir / f"{ep_id}.pt").resolve()
@@ -195,6 +242,7 @@ def _pack_step1_success_episode(
             "right_rgb": right,
             "action_vlact": actions_vlact,
             "action_robotwin": actions_rt,
+            "obs_state_robotwin": obs_state_rt,
             "think_sentence": None,
             "think_variants": [],
             "descriptive_think": None,
@@ -224,6 +272,7 @@ def _pack_lerobot_demo_episodes(
     episodes_out_dir: Path,
     target_wh: Tuple[int, int] = (280, 210),
     seed: int = 42,
+    ckpt_profile: Optional[VLActCheckpointProfile] = None,
 ) -> List[Dict[str, Any]]:
     """Optionally import matching official RoboTwin LeRobot v2.1 demos as anti-forgetting base data."""
     import pyarrow.parquet as pq
@@ -271,8 +320,11 @@ def _pack_lerobot_demo_episodes(
             v_right = lerobot_dir / f"videos/chunk-{chunk_idx:03d}/observation.images.cam_right_wrist/episode_{ep_idx:06d}.mp4"
             if not (pq_path.is_file() and v_head.is_file() and v_left.is_file() and v_right.is_file()):
                 continue
-            tbl = pq.read_table(pq_path, columns=["action", "task_index"])
+            schema_names = set(pq.read_schema(pq_path).names)
+            cols = ["action", "task_index"] + (["observation.state"] if "observation.state" in schema_names else [])
+            tbl = pq.read_table(pq_path, columns=cols)
             actions_rt = np.asarray(tbl["action"].to_pylist(), dtype=np.float32)
+            raw_obs_st = tbl["observation.state"].to_pylist() if "observation.state" in schema_names else None
             task_idx = int(tbl["task_index"].to_pylist()[0])
             instr = task_map.get(task_idx) or (str(ep["tasks"][0]) if ep.get("tasks") else "")
             head = _read_mp4_frames(v_head, target_wh)
@@ -294,8 +346,9 @@ def _pack_lerobot_demo_episodes(
                     "head_rgb": head[:n],
                     "left_rgb": left[:n],
                     "right_rgb": right[:n],
-                    "action_vlact": robotwin_actions_to_vlact_wrap(actions_rt[:n]),
+                    "action_vlact": robotwin_actions_to_vlact(actions_rt[:n], profile=ckpt_profile),
                     "action_robotwin": actions_rt[:n],
+                    "obs_state_robotwin": _reconstruct_obs_state(actions_rt[:n], raw_obs_st),
                     "think_sentence": None,
                     "descriptive_think": None,
                 },
@@ -322,45 +375,77 @@ def build_causal_dataset(
     *,
     think_index_path: Path,
     output_dir: Path,
+    extra_think_index_paths: Sequence[Path] = (),
     rollout_dirs: Sequence[Path] = (),
     lerobot_dir: Optional[Path] = None,
     lerobot_task_substrings: Sequence[str] = (),
     lerobot_max_per_task: int = 50,
+    ckpt_dir: Optional[Path] = None,
     val_ratio: float = 0.1,
     seed: int = 42,
 ) -> Dict[str, Any]:
     output_dir = Path(output_dir).resolve()
     episodes_dir = output_dir / "episodes"
     episodes_dir.mkdir(parents=True, exist_ok=True)
-    target_wh = DEFAULT_IMAGE_BUCKETS[1]  # (280, 210) for 4:3 RoboTwin cameras
+    ckpt_profile = resolve_vlact_checkpoint_profile(ckpt_dir) if ckpt_dir is not None else None
+    target_wh = (
+        ckpt_profile.image_buckets[-1]
+        if (ckpt_profile is not None and ckpt_profile.image_buckets)
+        else DEFAULT_IMAGE_BUCKETS[1]
+    )
 
-    think_idx = json.loads(Path(think_index_path).read_text(encoding="utf-8"))
     all_eps: List[Dict[str, Any]] = []
+    seen_ep_ids: set[str] = set()
 
-    # 1. Pack golden RUA causal_prevention trajectories
-    for entry in think_idx.get("entries", []):
-        rec = _pack_rescue_episode(think_entry=entry, episodes_out_dir=episodes_dir, target_wh=target_wh)
-        if rec is not None:
-            all_eps.append(rec)
+    # 1. Pack golden RUA causal_prevention (and optional extra e.g. inplace_recovery) trajectories
+    index_specs: List[Tuple[Path, str, str]] = [(Path(think_index_path), "rua_causal_prevention", "rua_causal")]
+    for idx_i, extra_p in enumerate(extra_think_index_paths):
+        index_specs.append((Path(extra_p), f"rua_extra_{idx_i}", f"rua_extra{idx_i}"))
+
+    for idx_path, src_tag, id_pfx in index_specs:
+        think_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        for entry in think_idx.get("entries", []):
+            track = str(entry.get("track") or "")
+            eff_src = f"rua_{track}" if track else src_tag
+            eff_pfx = f"rua_{track}" if track and idx_path != Path(think_index_path) else id_pfx
+            rec = _pack_rescue_episode(
+                think_entry=entry,
+                episodes_out_dir=episodes_dir,
+                target_wh=target_wh,
+                ckpt_profile=ckpt_profile,
+                source_tag=eff_src,
+                id_prefix=eff_pfx,
+            )
+            if rec is not None and rec["episode_id"] not in seen_ep_ids:
+                seen_ep_ids.add(rec["episode_id"])
+                all_eps.append(rec)
 
     # 2. Pack Base VLA Step 1 successful trajectories
     for ep_dir in _discover_step1_success_dirs(rollout_dirs):
-        rec = _pack_step1_success_episode(ep_dir=ep_dir, episodes_out_dir=episodes_dir, target_wh=target_wh)
-        if rec is not None:
+        rec = _pack_step1_success_episode(
+            ep_dir=ep_dir,
+            episodes_out_dir=episodes_dir,
+            target_wh=target_wh,
+            ckpt_profile=ckpt_profile,
+        )
+        if rec is not None and rec["episode_id"] not in seen_ep_ids:
+            seen_ep_ids.add(rec["episode_id"])
             all_eps.append(rec)
 
     # 3. Optionally pack official LeRobot v2.1 demos
     if lerobot_dir is not None and lerobot_task_substrings:
-        all_eps.extend(
-            _pack_lerobot_demo_episodes(
-                lerobot_dir=lerobot_dir,
-                task_substrings=lerobot_task_substrings,
-                max_episodes_per_task=lerobot_max_per_task,
-                episodes_out_dir=episodes_dir,
-                target_wh=target_wh,
-                seed=seed,
-            )
-        )
+        for rec in _pack_lerobot_demo_episodes(
+            lerobot_dir=lerobot_dir,
+            task_substrings=lerobot_task_substrings,
+            max_episodes_per_task=lerobot_max_per_task,
+            episodes_out_dir=episodes_dir,
+            target_wh=target_wh,
+            seed=seed,
+            ckpt_profile=ckpt_profile,
+        ):
+            if rec["episode_id"] not in seen_ep_ids:
+                seen_ep_ids.add(rec["episode_id"])
+                all_eps.append(rec)
 
     # Deterministic stratified train/val split by (is_rescue, task_name)
     rng = random.Random(int(seed))
@@ -402,22 +487,26 @@ def build_causal_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build unified fast-loading causal VLA dataset manifest.")
     parser.add_argument("--think-index", type=Path, required=True)
+    parser.add_argument("--extra-think-indices", nargs="*", type=Path, default=[])
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--rollout-dirs", nargs="*", type=Path, default=[])
     parser.add_argument("--lerobot-dir", type=Path, default=None)
     parser.add_argument("--lerobot-tasks", nargs="*", type=str, default=[])
     parser.add_argument("--lerobot-max-per-task", type=int, default=50)
+    parser.add_argument("--ckpt-dir", type=Path, default=None)
     parser.add_argument("--val-ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     build_causal_dataset(
         think_index_path=args.think_index,
+        extra_think_index_paths=args.extra_think_indices,
         output_dir=args.output_dir,
         rollout_dirs=args.rollout_dirs,
         lerobot_dir=args.lerobot_dir,
         lerobot_task_substrings=args.lerobot_tasks,
         lerobot_max_per_task=args.lerobot_max_per_task,
+        ckpt_dir=args.ckpt_dir,
         val_ratio=args.val_ratio,
         seed=args.seed,
     )
