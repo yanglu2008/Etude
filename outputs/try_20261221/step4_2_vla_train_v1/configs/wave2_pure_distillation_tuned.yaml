@@ -1,0 +1,34 @@
+# Wave 2 Tuned Variant 1: pure_distillation_tuned
+# Data-driven adjustments from Wave 1 pure_distillation_base:
+# - Rescue val action loss (0.088 mug / 0.165 blocks) was 3-10x higher than base (0.031 / 0.016)
+#   and val_action_loss plateaued/crept slightly after step 800 (0.07157 -> 0.07514).
+# - Increase rescue sampling ratio (0.50 -> 0.65), stronger regularization (dropout 0.10, wd 1e-3),
+#   gentler LRs (lora 1.5e-5, expert 2.0e-5), longer cosine schedule (2500 steps).
+
+seed: 42
+mode: pure_distillation
+
+model:
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.10
+  freeze_vision_encoder: true
+  gradient_checkpointing: true
+
+data:
+  action_horizon: 32
+  sample_rescue_action_ratio: 0.65
+
+train:
+  batch_size: 4
+  grad_accum: 4
+  num_workers: 2
+  max_steps: 2500
+  warmup_steps: 125
+  lr_lora: 1.5e-5
+  lr_action_expert: 2.0e-5
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+  log_every: 20
+  eval_every: 200
+  save_every: 500

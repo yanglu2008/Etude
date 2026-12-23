@@ -1,0 +1,274 @@
+{
+  "episode_name": "stack_blocks_three_ep84_seed100789_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100789,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 416,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=0.014, win_delta=0.011, curr=0.675)",
+  "queries_used": 5,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        260,
+        325
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        280,
+        320
+      ],
+      "steps": [
+        280,
+        293,
+        307,
+        320
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        293,
+        320
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        495,
+        512
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        310,
+        320
+      ],
+      "steps": [
+        310,
+        313,
+        317,
+        320
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 294,
+    "failure_event_window": [
+      295,
+      320
+    ],
+    "failure_mechanism": "off_center_or_unstable_grasp",
+    "evidence_summary": "At step 294 the green block (block2) was stably stacked on the red block (block1) on the table (block1 z=0.765, block2 z=0.815, both up_z=1.00) with the right gripper open (actual 0.98). At step 295 the right gripper re-closed (cmd 0.01, actual 0.65) on the already-placed green block while its fingers also straddled the red block (Rf2 contact on both block1 and block2), and the arm lift over steps 303-315 raised the whole two-block stack ~5 cm (block1 z 0.767->0.819, block2 0.817->0.869). When the gripper opened at steps 313-316 while still in contact, block2 slid 58 mm in the EE frame, block1 fell back to the table, and by step 320 block2 had tipped (up_z 1.00 -> -0.29 -> 0.00), leaving the green block lying on its side beside the red block.",
+    "counterfactual_think": "At step 294 the green-on-red stack is intact and upright on the table and the right gripper is open with only one finger grazing the stack, so the placement is already complete. Re-closing at 295 pinched the red block together with the green block, and the following lift plus open dragged the green block off its support and collapsed the stack. Preventive action: retract the right gripper upward/away without re-closing, leave the green-on-red stack untouched, and proceed to pick the blue block."
+  },
+  "recovery_path": {
+    "t_recovery": 512,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=512 all three blocks remain on the tabletop inside the reachable workspace: red block1 at [-0.006,-0.107] with up_z=+1.000, blue block3 at [+0.328,+0.018] with up_z=+1.000, and green block2 at [+0.102,-0.114] with up_z=-0.000 (rotated 90 deg, lying on a side face) and table contact only. The right gripper is closed at actual opening 0.18 (wedged) hovering above the blocks. Because the green block is tipped/rotated away from upright, re-grasp and re-orientation must be verified by the downstream planner.",
+    "recovery_think": "First open/reset the wedged right gripper (actual 0.18) and lift clear. Then re-grasp the green block from its new side-face orientation, re-seat it upright and centered on the red block (which is already upright at the table center), and finally pick the upright blue block and place it on top of the green block."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 61,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.746,
+          "curr_val": 0.0
+        },
+        {
+          "step": 122,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.998
+        }
+      ],
+      "right": [
+        {
+          "step": 198,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.989,
+          "curr_val": 0.001
+        },
+        {
+          "step": 279,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.057,
+          "curr_val": 0.994
+        },
+        {
+          "step": 294,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.932,
+          "curr_val": 0.014
+        },
+        {
+          "step": 312,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.086,
+          "curr_val": 0.571
+        },
+        {
+          "step": 313,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.571,
+          "curr_val": 0.412
+        },
+        {
+          "step": 314,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.412,
+          "curr_val": 0.619
+        },
+        {
+          "step": 317,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.961,
+          "curr_val": 0.485
+        },
+        {
+          "step": 318,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.485,
+          "curr_val": 0.96
+        },
+        {
+          "step": 324,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.92,
+          "curr_val": 0.255
+        },
+        {
+          "step": 331,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.05,
+          "curr_val": 0.659
+        },
+        {
+          "step": 332,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.659,
+          "curr_val": 0.336
+        },
+        {
+          "step": 347,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.464,
+          "curr_val": 0.85
+        },
+        {
+          "step": 348,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.85,
+          "curr_val": 0.201
+        },
+        {
+          "step": 349,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.201,
+          "curr_val": 0.637
+        },
+        {
+          "step": 350,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.637,
+          "curr_val": 0.056
+        },
+        {
+          "step": 413,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.01,
+          "curr_val": 1.0
+        },
+        {
+          "step": 418,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.992,
+          "curr_val": 0.001
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          -0.0064,
+          -0.1073,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2432,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          0.1024,
+          -0.1143,
+          0.765
+        ],
+        "delta_xyz_norm": 0.0925,
+        "up_z_at_t_now": -0.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          0.328,
+          0.0177,
+          0.765
+        ],
+        "delta_xyz_norm": 0.0585,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 49179,
+    "completion": 16780,
+    "total": 65959
+  },
+  "total_latency_sec": 217.407,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

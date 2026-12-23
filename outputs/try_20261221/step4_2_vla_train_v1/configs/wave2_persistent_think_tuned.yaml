@@ -1,0 +1,54 @@
+# Wave 2 Tuned Variant 3: persistent_think_tuned
+# Data-driven adjustments from Wave 1 persistent_think_base:
+# - Wave 1 hit 92.19% val_think_recall & 1.56% FPR @ step 800 with clean monotonic ThinkElapsedEncoder,
+#   but val_ntp_loss crept slightly after step 400 (0.405 -> 0.441) and rescue persist/action loss
+#   had room to improve further.
+# - Halve lr_lm_head (1e-4 -> 5e-5), raise VQA retention (0.10 -> 0.20), stronger regularization
+#   (dropout 0.10, wd 1e-3), focus more action capacity on rescue persist (0.28) + rescue action (0.65)
+#   with lr_action_expert 3.5e-5, lr_think_elapsed 1.5e-4, and longer 3000-step cosine schedule.
+
+seed: 42
+mode: persistent_think
+
+model:
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.10
+  freeze_vision_encoder: true
+  gradient_checkpointing: true
+  ntp_loss_weight: 0.45
+
+data:
+  action_horizon: 32
+  trigger_window: 16
+  persist_extra_chunks: 3
+  use_descriptive_think: false
+  sample_trigger_ratio: 0.16
+  sample_persist_ratio: 0.28
+  sample_rescue_action_ratio: 0.65
+
+train:
+  batch_size: 2
+  grad_accum: 8
+  vqa_batch_size: 2
+  num_workers: 2
+  max_steps: 2000
+  warmup_steps: 100
+  think_trigger_weight: 3.0
+  action_start_weight: 1.0
+  vqa_loss_weight: 0.20
+  lr_lora: 2.0e-5
+  lr_lm_head: 5.0e-5
+  lr_embed: 3.0e-5
+  lr_action_expert: 3.5e-5
+  lr_think_elapsed: 1.5e-4
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+  log_every: 20
+  eval_every: 200
+  save_every: 500
+
+inference:
+  think_threshold: null
+  max_think_tokens: 80
+  persist_extra_chunks: 3

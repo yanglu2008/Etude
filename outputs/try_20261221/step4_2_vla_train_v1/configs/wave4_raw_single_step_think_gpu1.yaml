@@ -1,0 +1,48 @@
+# Wave 4 Clean Lossless Single-Step Think on GPU 1 (33.5 GiB free -> bs=2, ga=8 peaks ~28.3 GB)
+seed: 42
+mode: single_step_think
+
+model:
+  lora_r: 32
+  lora_alpha: 64
+  lora_dropout: 0.10
+  freeze_vision_encoder: true
+  freeze_action_expert_body: false
+  gradient_checkpointing: true
+  ntp_loss_weight: 0.45
+
+data:
+  action_horizon: 32
+  trigger_window: 16
+  persist_extra_chunks: 0
+  use_descriptive_think: false
+  sample_trigger_ratio: 0.15
+  sample_persist_ratio: 0.0
+  sample_rescue_action_ratio: 0.294
+  task_balanced: true
+  dedup_rescue_motion_thresh: 0.0
+
+train:
+  batch_size: 2
+  grad_accum: 8
+  vqa_batch_size: 2
+  num_workers: 2
+  max_steps: 1000
+  warmup_steps: 50
+  think_trigger_weight: 3.0
+  action_start_weight: 1.0
+  vqa_loss_weight: 0.20
+  lr_lora: 2.5e-5
+  lr_lm_head: 6.0e-5
+  lr_embed: 3.0e-5
+  lr_action_expert: 2.5e-5
+  expert_anchor_lambda: 30.0
+  weight_decay: 1.0e-3
+  grad_clip: 1.0
+  log_every: 20
+  eval_every: 200
+  save_every: 500
+
+inference:
+  think_threshold: null
+  max_think_tokens: 80

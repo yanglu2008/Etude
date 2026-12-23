@@ -1,0 +1,156 @@
+{
+  "episode_name": "hanging_mug_ep20_seed100024_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100024,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 384,
+  "t_now": 672,
+  "trigger_reason": "progress_stall(window_gain=-0.002, win_delta=0.001, curr=0.985)",
+  "queries_used": 4,
+  "max_queries": 12,
+  "truncated_turns": 1,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        100,
+        240
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        160,
+        230
+      ],
+      "steps": [
+        160,
+        183,
+        207,
+        230
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        168,
+        196
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        176,
+        190
+      ],
+      "steps": [
+        176,
+        181,
+        185,
+        190
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 181,
+    "failure_event_window": [
+      182,
+      186
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "After the left arm placed the mug upright on the table (z=0.740, up_z=+1.00, contacts=[tbl] from step 132 onward), the right arm approached with an open gripper (R_cmd=1.00) and made single-finger contact Rf1 at steps 172-183. At step 182 the mug was displaced 30mm/14deg (z=0.750, up_z=+0.97) and at step 184 it was airborne (z=0.601, up_z=-0.95), falling to z=0.030 with up_z=-0.00 by step 220; right-wrist frames at 181/183 show the mug tipping and by 185 it is gone from view.",
+    "counterfactual_think": "At step 181 the mug was still upright and stable on the table (z=0.740, up_z=+1.00, contacts=[tbl]) with the right gripper open and only one finger touching its rim. The right arm's approach was off-center, so the single-finger push tipped the mug over the table edge. A preventive action would be to re-align/retract the right gripper to a centered, two-finger straddle of the mug body (or open wider and approach from above) before any contact, avoiding the rim push."
+  },
+  "recovery_path": {
+    "t_recovery": 672,
+    "recovery_feasibility": "unrecoverable",
+    "recovery_rationale": "At t_now the mug is at [-0.693, -1.653, 0.029] with up_z=-0.001 and contacts=none(airborne) — it has fallen off the table onto the floor, 1.87m from its start pose and far outside the reachable tabletop workspace. The head and wrist views at step 672 show only the empty table and the rack; the mug is not visible or reachable.",
+    "recovery_think": null
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 672,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.55,
+          "curr_val": 0.0
+        },
+        {
+          "step": 116,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.978
+        }
+      ],
+      "right": [
+        {
+          "step": 228,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.0
+        },
+        {
+          "step": 380,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.011,
+          "curr_val": 0.649
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          -0.6927,
+          -1.6533,
+          0.0292
+        ],
+        "delta_xyz_norm": 1.8739,
+        "up_z_at_t_now": -0.0009
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.1818,
+          0.141,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 32792,
+    "completion": 20127,
+    "total": 52919
+  },
+  "total_latency_sec": 254.777,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

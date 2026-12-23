@@ -1,0 +1,150 @@
+{
+  "episode_name": "hanging_mug_ep88_seed101031_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 101031,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 256,
+  "t_now": 384,
+  "trigger_reason": "progress_stall(window_gain=-0.061, win_delta=0.020, curr=0.693)",
+  "queries_used": 4,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        195,
+        235
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        200,
+        232
+      ],
+      "steps": [
+        200,
+        211,
+        221,
+        232
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        170,
+        204
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        180,
+        204
+      ],
+      "steps": [
+        180,
+        188,
+        196,
+        204
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 203,
+    "failure_event_window": [
+      204,
+      213
+    ],
+    "failure_mechanism": "off_center_or_unstable_grasp",
+    "evidence_summary": "At steps 195-203 the open R gripper (cmd/act=1.00) was already in 2-finger contact with the mug rim/handle region (right_wrist view at 180-204 shows the mug rim filling the frame with fingers at the frame edge, not straddling the mug body). At step 204 R_grip CLOSE was commanded (cmd 1.00->0.00) but actual opening stayed jammed at 0.90-0.91 through step 210, then snapped to 0.73/0.30/0.18 at steps 211-213 while the mug pivoted 46mm/29deg inside the closed gripper (in_ee_dpos 2mm->46mm, in_ee_drot 0d->29d). The mug never left the table (z=0.740-0.754 throughout), and the subsequent R attempts at 277-291 and 340-352 also failed to lift it, so the hanging phase never occurred.",
+    "counterfactual_think": "At step 203 the mug is still upright and resting on the table (z=0.740, up_z=1.00) with the R gripper open at 1.00 but already wedged against the mug rim/handle (2-finger contact since step 195). Closing from this off-center, rim-straddling pose jams the fingers and then snaps them shut, pivoting the mug 46mm/29deg out of the gripper and leaving it on the table. Preventive action: before closing, re-align the R gripper so both fingers straddle the mug body (not the rim/handle) with the mug centered between the pads, then close and verify a symmetric 2-finger grip before lifting."
+  },
+  "recovery_path": {
+    "t_recovery": 384,
+    "recovery_feasibility": "recoverable",
+    "recovery_rationale": "Objects table at t_now=384: mug at [-0.059,-0.085,+0.740] with up_z=+1.000 and contacts=[table] only; rack contacts=none. The 3-camera t_now strip shows the mug standing upright and free on the open tabletop, ~0.28m clear of the rack base, with the right arm hovering above and no occlusion or trapping. The mug is inside the reachable workspace in a normal stable pose with clear approach space.",
+    "recovery_think": "The mug is upright and free on the table at [-0.059,-0.085,0.740], so the hanging sub-task can be retried in place. Re-approach with the R gripper centered on the mug body (avoid the rim/handle that caused the step-204 jam), confirm both fingers straddle the body before closing, close and verify a symmetric grip, lift, then hang the handle on the medium rack rod."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 384,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.0
+        },
+        {
+          "step": 118,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.356,
+          "curr_val": 0.976
+        }
+      ],
+      "right": [
+        {
+          "step": 203,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.001
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          -0.0592,
+          -0.085,
+          0.7399
+        ],
+        "delta_xyz_norm": 0.1912,
+        "up_z_at_t_now": 1.0
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.1221,
+          0.1354,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 22590,
+    "completion": 5167,
+    "total": 27757
+  },
+  "total_latency_sec": 200.503,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

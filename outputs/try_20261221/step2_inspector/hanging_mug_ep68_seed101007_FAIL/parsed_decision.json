@@ -1,0 +1,165 @@
+{
+  "episode_name": "hanging_mug_ep68_seed101007_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 101007,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 448,
+  "t_now": 608,
+  "trigger_reason": "progress_stall(window_gain=-0.028, win_delta=-0.065, curr=0.951)",
+  "queries_used": 3,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        170,
+        205
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        176,
+        200
+      ],
+      "steps": [
+        176,
+        184,
+        192,
+        200
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        316,
+        400
+      ],
+      "stride": 6
+    }
+  ],
+  "causal_path": {
+    "t_cause": 180,
+    "failure_event_window": [
+      181,
+      186
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "Physics telemetry shows the mug resting upright on the table (z=0.740, up_z=+1.00) through step 181 while the right gripper approached fully OPEN (R_cmd/act=1.00/1.00); at step 182 the mug's up_z collapses to +0.56 and by step 183 to -0.24 with z jumping to 0.824m and in-EE drift spiking to 126mm/122deg, i.e. the open right finger struck the mug and flipped it over. Wrist/head frames at steps 176-200 confirm the mug tipping inside the open right fingers (step 184 right_wrist shows the mug lying on its side). The subsequent R_grip CLOSE at step 199 jammed (cmd 0.08 vs actual 0.85, no closure) on the already-tipped mug, the inverted mug (up_z=-0.81) was pressed against the rack at step 299, and after R_grip OPEN at step 319 the mug fell off the table (z 0.920 -> 0.033m by step 386).",
+    "counterfactual_think": "At step 180 the mug is still upright and stable on the table (z=0.740, up_z=+1.00) and the right gripper is open and descending with only 9mm of in-EE drift, so the approach is still correctable. If the right arm had paused/retracted and re-approached with a centered, lower-clearance open-finger descent (or closed the fingers before contact), the mug would not have been knocked over, and a clean upright grasp would have avoided the jammed close, the inverted rack contact, and the final drop off the table."
+  },
+  "recovery_path": {
+    "t_recovery": 608,
+    "recovery_feasibility": "unrecoverable",
+    "recovery_rationale": "At t_now=608 the mug is at [-0.951, +0.363, +0.029] with up_z=+0.115 and contacts=none(airborne): it has fallen off the tabletop (table surface at z~0.74) onto the floor, ~1.14m from its start and far outside the reachable bimanual workspace. The 3-camera t_now strip shows an empty table with only the rack and arm shadows, and the head overview frames from step 373 onward show no mug on the table.",
+    "recovery_think": null
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 608,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.003
+        },
+        {
+          "step": 113,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.001,
+          "curr_val": 0.818
+        }
+      ],
+      "right": [
+        {
+          "step": 198,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.995,
+          "curr_val": 0.08
+        },
+        {
+          "step": 318,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.003,
+          "curr_val": 0.976
+        },
+        {
+          "step": 333,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.979,
+          "curr_val": 0.43
+        },
+        {
+          "step": 335,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.193,
+          "curr_val": 0.887
+        },
+        {
+          "step": 341,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.289
+        },
+        {
+          "step": 347,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.01,
+          "curr_val": 0.911
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          -0.9514,
+          0.3632,
+          0.0294
+        ],
+        "delta_xyz_norm": 1.139,
+        "up_z_at_t_now": 0.1233
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2672,
+          0.1445,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 22275,
+    "completion": 5074,
+    "total": 27349
+  },
+  "total_latency_sec": 87.934,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

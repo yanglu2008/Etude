@@ -1,0 +1,194 @@
+{
+  "episode_name": "hanging_mug_ep65_seed100554_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100554,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 384,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=-0.015, win_delta=-0.007, curr=0.938)",
+  "queries_used": 6,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        170,
+        215
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        180,
+        200
+      ],
+      "steps": [
+        180,
+        187,
+        193,
+        200
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        178,
+        190
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        100,
+        170
+      ],
+      "steps": [
+        100,
+        114,
+        128,
+        142,
+        156,
+        170
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        160,
+        178
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        470,
+        512
+      ],
+      "steps": [
+        470,
+        484,
+        498,
+        512
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 183,
+    "failure_event_window": [
+      183,
+      186
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "The left arm had already placed the mug upright and retracted cleanly (mug z=0.740, up_z=+1.00, contacts=[tbl] from step 156 through 183). At step 184 the mug abruptly tipped (up_z +1.00 -> +0.45 -> +0.00 by step 186, z 0.740 -> 0.785, in_ee drift 63mm/63deg) while the right gripper was still fully open (R_cmd=1.00, R_act=1.00) with only Rf2 touching the mug, i.e. the open right finger swept into the mug during approach. Every later anomaly (jammed R close at step 203 with actual stuck at 0.92, in-gripper slip at 289-292, unheld drop at 312-324, and the 353-481 retry spikes) is a downstream consequence of the mug now lying on its side.",
+    "counterfactual_think": "At step 183 the mug is still upright and stable on the table (up_z=+1.00, z=0.740) and the right arm is only just making first finger contact (Rf1, dL2=0.04) with the gripper fully open. Continuing this approach trajectory drives the open finger into the mug body and flips it over, destroying the upright pose needed for a rim/body grasp and making the rack hang impossible. A preventive action at step 183 - backing the right wrist off, re-approaching from above with the gripper pre-aligned/partially closed around the mug body, or offsetting the approach laterally to clear the mug wall - would have preserved the upright mug and allowed a clean grasp."
+  },
+  "recovery_path": {
+    "t_recovery": 512,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=512 the mug is still on the tabletop (contacts@t_now=[table], pos=[+0.075,+0.214,+0.771]) inside the reachable workspace, but it is lying on its side with up_z=-0.000 (far from +1.0) and sits close to the rack base fixture, as seen in the head and right-wrist views. The right gripper is open and hovering above it, not jammed. Re-grasping and re-orienting a tipped mug next to the rack base requires downstream privileged planner verification.",
+    "recovery_think": "The mug is intact and on the table but tipped onto its side near the rack base. Recovery would need the right arm to back off, approach the lying mug from a clear lateral direction, grasp the body/rim, lift and re-orient it upright (or directly align the handle to the rack hook), then hang it on the dark gray angled rack - feasible in principle but needs planner verification of clearance around the rack base."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.9,
+          "curr_val": 0.0
+        },
+        {
+          "step": 116,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.003,
+          "curr_val": 0.954
+        }
+      ],
+      "right": [
+        {
+          "step": 202,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.995,
+          "curr_val": 0.005
+        },
+        {
+          "step": 287,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.009,
+          "curr_val": 0.975
+        },
+        {
+          "step": 288,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.975,
+          "curr_val": 0.0
+        },
+        {
+          "step": 310,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.967
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.0755,
+          0.2145,
+          0.7714
+        ],
+        "delta_xyz_norm": 0.3883,
+        "up_z_at_t_now": -0.0008
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2507,
+          0.1391,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 31458,
+    "completion": 6633,
+    "total": 38091
+  },
+  "total_latency_sec": 82.223,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

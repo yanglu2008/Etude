@@ -1,0 +1,182 @@
+{
+  "episode_name": "stack_blocks_three_ep11_seed100012_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100012,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 192,
+  "t_now": 288,
+  "trigger_reason": "progress_regression(peak=0.592, curr=0.328, drop=0.263)",
+  "queries_used": 4,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        185,
+        200
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        230,
+        265
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        186,
+        196
+      ],
+      "steps": [
+        186,
+        189,
+        193,
+        196
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        232,
+        258
+      ],
+      "steps": [
+        232,
+        237,
+        242,
+        248,
+        253,
+        258
+      ],
+      "wrists": false
+    }
+  ],
+  "causal_path": {
+    "t_cause": 191,
+    "failure_event_window": [
+      191,
+      196
+    ],
+    "failure_mechanism": "off_center_or_unstable_grasp",
+    "evidence_summary": "At step 191 the right gripper was still open (cmd 0.59, actual 0.94) with block2 flat on the table (z=0.765, up_z=+1.00), but the wrist views at steps 186-196 show the green block approached diagonally and pinched at a corner rather than across two parallel faces. The CLOSE at step 192 immediately produced a 26-27 deg in-EE pivot of block2 (in_ee_dpos 15-16mm, dz +7.8mm) while the actual finger opening jammed at 0.66-0.67 against cmd 0.00, confirming a wedged, off-center grasp. block2 was then carried tilted and set down off-center on block1's edge (contact at step 236, block1 y=-0.065 vs block2 y=+0.046, ~0.11m lateral offset), so the release at step 249 let block2 topple (up_z 0.99 -> -0.12 by step 264) and knock block1 over (up_z 1.00 -> 0.00 at steps 257-258).",
+    "counterfactual_think": "At step 191 the green block is still resting flat and upright on the table (up_z=+1.00) with the gripper open (actual 0.94) and only lightly touching it, so the grasp is still fully correctable. If the close proceeds as commanded, the fingers pinch the block's corner, it pivots ~26 deg inside the closed gripper, and the resulting tilted, off-center placement on the red block's edge topples the stack. Preventive action: before closing, re-align the right gripper so its fingers straddle two opposite parallel faces of block2 (yaw/offset correction, descend to mid-height), then close and verify zero in-EE drift before lifting."
+  },
+  "recovery_path": {
+    "t_recovery": 288,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=288 both target blocks are still on the reachable tabletop near the center (block1 at [+0.048,-0.065,+0.792], block2 at [+0.047,+0.046,+0.765], block3 untouched at [+0.279,-0.073,+0.765] with up_z=+1.000), but both are lying on their sides: up_z@t_now = +0.007 for block1 (still pinched in the right gripper, 2-finger contact) and +0.000 for block2 (table contact only). The 3-camera t_now strip confirms the red block is held tilted in the right gripper with the green block flat on the table behind it, so re-grasping and re-orienting are required before any stacking.",
+    "recovery_think": "Open the right gripper to release the tipped red block onto the table, then re-grasp each block from above with a yaw-aligned, two-parallel-face pinch, rotate each back to up_z ~ +1.0, and re-place block1 at the center as the base before stacking block2 on it; the blue block is still upright and undisturbed."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 288,
+    "gripper_transitions": {
+      "left": [],
+      "right": [
+        {
+          "step": 57,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.0
+        },
+        {
+          "step": 118,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.338,
+          "curr_val": 0.977
+        },
+        {
+          "step": 191,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.593,
+          "curr_val": 0.0
+        },
+        {
+          "step": 248,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 0.501
+        },
+        {
+          "step": 260,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.002
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          0.0482,
+          -0.0652,
+          0.7918
+        ],
+        "delta_xyz_norm": 0.1203,
+        "up_z_at_t_now": 0.0072,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          0.0475,
+          0.0457,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2103,
+        "up_z_at_t_now": 0.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          0.279,
+          -0.0731,
+          0.765
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 26419,
+    "completion": 5826,
+    "total": 32245
+  },
+  "total_latency_sec": 177.603,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

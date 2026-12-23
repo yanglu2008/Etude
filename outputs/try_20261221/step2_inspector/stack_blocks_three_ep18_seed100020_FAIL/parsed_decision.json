@@ -1,0 +1,220 @@
+{
+  "episode_name": "stack_blocks_three_ep18_seed100020_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100020,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 288,
+  "t_now": 352,
+  "trigger_reason": "progress_regression(peak=0.669, curr=0.468, drop=0.201)",
+  "queries_used": 7,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        240,
+        300
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        250,
+        300
+      ],
+      "steps": [
+        250,
+        267,
+        283,
+        300
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        285,
+        300
+      ],
+      "steps": [
+        285,
+        290,
+        295,
+        300
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        300,
+        352
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        278,
+        300
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        291,
+        299
+      ],
+      "steps": [
+        291,
+        294,
+        296,
+        299
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        288,
+        293
+      ],
+      "steps": [
+        288,
+        290,
+        291,
+        293
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 262,
+    "failure_event_window": [
+      263,
+      297
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "At step 250 the right gripper descended so deep during placement that its fingers contacted block1 (red) while holding block2 (green), straddling the red block (R_fingers contacted block1 steps 250-281). At step 263 R_grip OPEN (cmd 0.01->0.99) while touching block1(2f) and block2(2f), pushing the green block (steps 270-279: net_dpos=19.0mm, net_drot=19.9deg). One finger stayed in contact with the green block (Rf1, steps 280-296) and in_ee drift grew to 55mm at step 293 as the gripper retracted, dragging the green block off the red block; at step 297 block2 lost contact with block1 and flipped (up_z -0.39 -> -1.00), landing inverted on the table.",
+    "counterfactual_think": "At t_cause=262 the green block is correctly stacked on the red block (z=0.815, up_z=+1.00, contacts [Rf2, block1]), but the right gripper's fingers straddle the red block. If the gripper opens now (as commanded at 263), the fingers push the green block (270-279 disturbance) and remain in contact during retraction, dragging it off the stack (291-297). Preventive action: lift the gripper ~2-3 cm so the fingers clear the red block before opening, then open and retract vertically."
+  },
+  "recovery_path": {
+    "t_recovery": 352,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=352 all three blocks are on the table within the reachable workspace: block1 (red) upright at [-0.017,-0.110,0.765] (up_z=+1.00, contacts=table), block2 (green) inverted at [+0.053,+0.016,0.765] (up_z=-1.00, contacts=table), block3 (blue) upright at [+0.245,-0.060,0.765] (up_z=+1.00, contacts=R_grip(2f),table) with the right gripper closed around it (1f at close at step 347, 20mm slip at steps 348-350). The green block's inverted pose requires re-orientation before stacking, and the blue grasp is off-center, so downstream privileged planner verification is needed.",
+    "recovery_think": "Re-open the right gripper to release the blue block cleanly, re-grasp the green block and flip it upright (up_z=+1.00), place it on the red block, then re-grasp the blue block with a centered 2-finger grasp and place it on the green block."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 352,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.964,
+          "curr_val": 0.002
+        },
+        {
+          "step": 122,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 0.999
+        }
+      ],
+      "right": [
+        {
+          "step": 198,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.064
+        },
+        {
+          "step": 262,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.993
+        },
+        {
+          "step": 346,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.972,
+          "curr_val": 0.0
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          -0.017,
+          -0.1097,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2585,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          0.0526,
+          0.0155,
+          0.765
+        ],
+        "delta_xyz_norm": 0.1139,
+        "up_z_at_t_now": -1.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          0.2449,
+          -0.0598,
+          0.7652
+        ],
+        "delta_xyz_norm": 0.02,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 53824,
+    "completion": 33567,
+    "total": 87391
+  },
+  "total_latency_sec": 742.064,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

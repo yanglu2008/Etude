@@ -1,0 +1,274 @@
+{
+  "episode_name": "hanging_mug_ep00_seed100000_FAIL",
+  "turns": [
+    {
+      "turn": 0,
+      "role": "user_turn0",
+      "text": "## Episode Overview (Strictly Causal: step <= t_now=384 ONLY)\n- Task: `hanging_mug` (seed=100000)\n- Instruction: \"Pick the hand-sized ceramic mug from the table, rotate it, place it, and then hang it onto the metallic angular rack with rod pair.\"\n- ProgressHead anchors: t_stall=288, t_now=384 (`progress_regression(peak=0.872, curr=0.683, drop=0.189)`)\n\n## ProgressHead Curve (step <= 384)\n  step=  0: p=0.002, window_delta=+0.000\n  step= 32: p=0.193, window_delta=+0.138\n  step= 64: p=0.206, window_delta=+0.166\n  step= 96: p=0.305, window_delta=+0.259\n  step=128: p=0.435, window_delta=+0.366\n  step=160: p=0.526, window_delta=+0.286\n  step=192: p=0.599, window_delta=+0.382\n  step=224: p=0.678, window_delta=+0.371\n  step=256: p=0.785, window_delta=+0.320\n  step=288: p=0.872, window_delta=+0.329 <-- [t_stall]\n  step=320: p=0.751, window_delta=+0.117\n  step=352: p=0.621, window_delta=-0.071\n  step=384: p=0.683, window_delta=-0.158 <-- [t_now: ALARM]\n\n## Discovered Objects (step=0 vs step=384)\nobject_id | kind | color | pos@0 -> pos@t_now (dxyz) | up_z@t_now | contacts@t_now\n----------+------+-------+---------------------------+------------+---------------\nmug | dynamic | - | [-0.113,-0.030,+0.740]->[-0.077,+0.122,+0.768] (0.158m) | +0.040 | table\nrack | static | rgb=(1.00,1.00,1.00) | [+0.262,+0.156,+0.741]->[+0.262,+0.156,+0.741] (0.000m) | +1.000 | none(airborne)\n\n## Chronological Physical Event Timeline (step <= 384)\n- [steps 11..21] (ARM_MOTION_SPIKE) L_arm abrupt joint jump at step 11 (dL2=0.180 rad, grip_cmd=1.00, actual=1.00)\n- [steps 28..135] (GRIPPER_CONTACT_SPAN) L_fingers contacted `mug` steps 28..135 (max 2f, z=0.740->peak 0.811->end 0.740m, end_cmd=1.00, end_others=[], end_table=True)\n- [step 50] (GRIP_CMD) L_grip CLOSE (cmd 0.96->0.03, actual=0.78->0.25@56) touching=['mug(1f)']\n- [step 123] (GRIP_CMD) L_grip OPEN (cmd 0.00->0.93, actual=0.36->0.98@129) touching=['mug(2f)']\n- [steps 157..159] (ARM_MOTION_SPIKE) R_arm abrupt joint jump at step 157 (dL2=0.178 rad, grip_cmd=1.00, actual=1.00)\n- [steps 157..166] (ARM_MOTION_SPIKE) L_arm abrupt joint jump at step 157 (dL2=0.197 rad, grip_cmd=1.00, actual=1.00)\n- [steps 172..304] (GRIPPER_CONTACT_SPAN) R_fingers contacted `mug` steps 172..304 (max 2f, z=0.740->peak 1.060->end 0.781m, end_cmd=1.00, end_others=[], end_table=True)\n- [step 199] (GRIP_CMD) R_grip CLOSE (cmd 0.99->0.41, actual=0.89->0.25@205) touching=['mug(1f)']\n- [step 290] (OBJ_CONTACT_ON) `mug` began touching ['rack'] at step 290 (z=0.884m, up_z=0.03, L_f=0, R_f=2)\n- [step 302] (GRIP_CMD) R_grip OPEN (cmd 0.02->1.00, actual=0.42->0.97@308) touching=['mug(2f)']\n- [steps 302..329] (UNHELD_DROP_OR_DISTURBANCE) `mug` moved/fell while unheld at steps 302..329: net_dpos=242.0mm (dz=-111.6mm), net_drot=171.3deg, up_z 0.03->0.04, z=0.880->0.769m, finger_touch=True, robot_body_hit=False, others=['rack']\n- [step 303] (OBJ_CONTACT_OFF) `mug` lost contact with ['rack'] at step 303 (z=0.825m, up_z=0.29, L_f=0, R_f=2)\n- [step 321] (ARM_MOTION_SPIKE) R_arm abrupt joint jump at step 321 (dL2=0.300 rad, grip_cmd=0.99, actual=0.99)\n- [step 353] (ARM_MOTION_SPIKE) R_arm abrupt joint jump at step 353 (dL2=0.677 rad, grip_cmd=1.00, actual=0.99)\n- [steps 353..356] (ARM_MOTION_SPIKE) L_arm abrupt joint jump at step 353 (dL2=0.446 rad, grip_cmd=0.99, actual=0.99)\n\n## Attached Initial Images\n1. `turn0_head_overview.jpg`: coarse head-camera overview frames at steps [0, 48, 96, 144, 192, 240, 288, 384].\n2. `turn0_t_now_3cam.jpg`: full-resolution 3-camera strip `[head | left_wrist | right_wrist]` at `t_now=384`.\n\n## Budget & Task\nYou have **12 query attempts** (`inspect_frames` + `inspect_physics` combined; `submit_diagnosis` is separate).\nInspect the earliest suspicious physical anomaly (using `include_wrists=True` if the head view is occluded), verify exact timing with `inspect_physics`, and call `submit_diagnosis`."
+    },
+    {
+      "turn": 1,
+      "latency_sec": 40.169,
+      "finish_reason": "tool_calls",
+      "usage": {
+        "completion_tokens": 2554,
+        "prompt_tokens": 4207,
+        "total_tokens": 6761,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 2311,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 2048
+        },
+        "cost": 0.0098356
+      },
+      "tool_calls": [
+        {
+          "name": "inspect_physics",
+          "args": {
+            "start_step": 280,
+            "end_step": 330,
+            "stride": 1
+          },
+          "status": "ok",
+          "effective_range": [
+            280,
+            330
+          ],
+          "stride": 2
+        },
+        {
+          "name": "inspect_frames",
+          "args": {
+            "start_step": 286,
+            "end_step": 310,
+            "num_frames": 4,
+            "include_wrists": true
+          },
+          "status": "ok",
+          "steps": [
+            286,
+            294,
+            302,
+            310
+          ],
+          "include_wrists": true,
+          "sheet": "turn1_q02_3cam.jpg"
+        },
+        {
+          "name": "inspect_physics",
+          "args": {
+            "start_step": 195,
+            "end_step": 215,
+            "stride": 1
+          },
+          "status": "ok",
+          "effective_range": [
+            195,
+            215
+          ],
+          "stride": 1
+        }
+      ]
+    },
+    {
+      "turn": 2,
+      "latency_sec": 60.375,
+      "finish_reason": "tool_calls",
+      "usage": {
+        "completion_tokens": 4262,
+        "prompt_tokens": 7843,
+        "total_tokens": 12105,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 4042,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 4160
+        },
+        "cost": 0.016721999999999997
+      },
+      "tool_calls": [
+        {
+          "name": "inspect_physics",
+          "args": {
+            "start_step": 216,
+            "end_step": 280,
+            "stride": 2
+          },
+          "status": "ok",
+          "effective_range": [
+            216,
+            280
+          ],
+          "stride": 2
+        },
+        {
+          "name": "inspect_frames",
+          "args": {
+            "start_step": 240,
+            "end_step": 288,
+            "num_frames": 4,
+            "include_wrists": false
+          },
+          "status": "ok",
+          "steps": [
+            240,
+            256,
+            272,
+            288
+          ],
+          "include_wrists": false,
+          "sheet": "turn2_q05_head.jpg"
+        }
+      ]
+    },
+    {
+      "turn": 3,
+      "latency_sec": 35.475,
+      "finish_reason": "tool_calls",
+      "usage": {
+        "completion_tokens": 3065,
+        "prompt_tokens": 10367,
+        "total_tokens": 13432,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 2852,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 7808
+        },
+        "cost": 0.0128096
+      },
+      "tool_calls": [
+        {
+          "name": "inspect_physics",
+          "args": {
+            "start_step": 298,
+            "end_step": 308,
+            "stride": 1
+          },
+          "status": "ok",
+          "effective_range": [
+            298,
+            308
+          ],
+          "stride": 1
+        },
+        {
+          "name": "inspect_frames",
+          "args": {
+            "start_step": 296,
+            "end_step": 304,
+            "num_frames": 4,
+            "include_wrists": true
+          },
+          "status": "ok",
+          "steps": [
+            296,
+            299,
+            301,
+            304
+          ],
+          "include_wrists": true,
+          "sheet": "turn3_q07_3cam.jpg"
+        }
+      ]
+    },
+    {
+      "turn": 4,
+      "latency_sec": 59.498,
+      "finish_reason": "tool_calls",
+      "usage": {
+        "completion_tokens": 3826,
+        "prompt_tokens": 11896,
+        "total_tokens": 15722,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 3709,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 10304
+        },
+        "cost": 0.0128968
+      },
+      "tool_calls": [
+        {
+          "name": "inspect_frames",
+          "args": {
+            "start_step": 360,
+            "end_step": 384,
+            "num_frames": 3,
+            "include_wrists": false
+          },
+          "status": "ok",
+          "steps": [
+            360,
+            372,
+            384
+          ],
+          "include_wrists": false,
+          "sheet": "turn4_q08_head.jpg"
+        }
+      ]
+    },
+    {
+      "turn": 5,
+      "latency_sec": 58.428,
+      "finish_reason": "tool_calls",
+      "usage": {
+        "completion_tokens": 3814,
+        "prompt_tokens": 12269,
+        "total_tokens": 16083,
+        "completion_tokens_details": {
+          "accepted_prediction_tokens": 0,
+          "audio_tokens": 0,
+          "reasoning_tokens": 3185,
+          "rejected_prediction_tokens": 0
+        },
+        "prompt_tokens_details": {
+          "audio_tokens": 0,
+          "cached_tokens": 11840
+        },
+        "cost": 0.010853999999999999
+      },
+      "tool_calls": [
+        {
+          "name": "submit_diagnosis",
+          "args": {
+            "causal_path": {
+              "t_cause": 300,
+              "failure_event_window": [
+                301,
+                306
+              ],
+              "failure_mechanism": "premature_gripper_release",
+              "evidence_summary": "Steps 290-301: the mug was held by the right gripper (2 fingers, 0 mm in-gripper drift) in a horizontal pose (up_z=0.03) merely resting on top of the rack at z=0.880 (contacts [Rf2, rack]) with no handle-over-rod engagement. At step 301-302 the right gripper was commanded OPEN (cmd 0.02->1.00, actual 0.42->0.97 by step 308) while the mug was only lightly touching the rack. The mug immediately fell off the rack (z 0.880->0.747, up_z 0.03->0.98, net_drot 171 deg, rack contact lost at step 303) and landed on its side on the table; at t_now=384 it lies at [-0.077,+0.122,+0.768] with up_z=+0.040 and contacts=table.",
+              "counterfactual_think": "At step 300 the mug is still firmly clamped in the closed right gripper, horizontal, resting on the rack at z=0.880 with only a light rack contact and no handle-rod engagement. If the gripper opens now, the mug has no support and will drop off the rack onto the table (exactly as observed at steps 302-306). Preventive action: keep the gripper closed, re-position/rotate the mug so its handle threads over the rack's rod pair (or lower it into a hooked pose), and confirm stable rack support before releasing."
+            },
+            "recovery_path": {
+              "t_recovery": 384,
+              "recovery_feasibility": "uncertain",
+              "recovery_rationale": "At t_now=384 the mug lies on its side on the open tabletop at [-0.077,+0.122,+0.768] with up_z=+0.040 and contacts=table, roughly 0.34 m from the rack and clear of fixtures, so it is reachable; however its tipped pose (up_z far from 1.0) requires a re-grasp and re-orientation before the hang can be retried, so downstream privileged planner verification is needed.",
+              "recovery_think": "Re-grasp the mug from its side on the table, rotate it to a handle-up/hookable orientation, then re-approach the rack and thread the handle over the rod pair, verifying stable rack support before opening the gripper."
+            }
+          },
+          "status": "accepted"
+        }
+      ]
+    }
+  ]
+}

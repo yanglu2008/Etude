@@ -1,0 +1,254 @@
+{
+  "episode_name": "hanging_mug_ep37_seed100515_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 100515,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 320,
+  "t_now": 640,
+  "trigger_reason": "progress_stall(window_gain=0.002, win_delta=-0.001, curr=0.990)",
+  "queries_used": 12,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        200,
+        300
+      ],
+      "stride": 3
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        203,
+        302
+      ],
+      "steps": [
+        203,
+        236,
+        269,
+        302
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        285,
+        312
+      ],
+      "steps": [
+        285,
+        294,
+        303,
+        312
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        300,
+        345
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        294,
+        310
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        600,
+        640
+      ],
+      "steps": [
+        600,
+        613,
+        627,
+        640
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        296,
+        302
+      ],
+      "steps": [
+        296,
+        298,
+        300,
+        302
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_physics",
+      "range": [
+        201,
+        214
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_physics",
+      "range": [
+        600,
+        640
+      ],
+      "stride": 4
+    },
+    {
+      "turn": 6,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        308
+      ],
+      "steps": [
+        300,
+        303,
+        305,
+        308
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 7,
+      "tool": "inspect_frames",
+      "range": [
+        250,
+        290
+      ],
+      "steps": [
+        250,
+        258,
+        266,
+        274,
+        282,
+        290
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 7,
+      "tool": "inspect_physics",
+      "range": [
+        250,
+        294
+      ],
+      "stride": 2
+    }
+  ],
+  "causal_path": {
+    "t_cause": 202,
+    "failure_event_window": [
+      203,
+      207
+    ],
+    "failure_mechanism": "off_center_or_unstable_grasp",
+    "evidence_summary": "At steps 201-202 the right gripper approached the mug off-center so only one finger (Rf1) touched it before the CLOSE command at step 203 (cmd 1.00->0.01, actual 0.84->0.25@209). Immediately after closure the mug pivoted inside the closed gripper at steps 206-207 (in_ee_dpos peak 19mm, drot 5.1deg) while still resting on the table (z=0.741, up_z=+1.00). During the subsequent lift the mug rotated to horizontal inside the closed gripper: z rose 0.754->1.067 over steps 230-254 while up_z collapsed 0.96->0.08, so the mug reached the rack at step 285 already lying on its side (z=0.912, up_z=0.00) and the commanded R_grip OPEN at step 302 dropped it off the rack (z 0.870->0.780 by step 304, up_z 0.03->0.99, then tipping to up_z=-0.71 by step 318).",
+    "counterfactual_think": "At step 202 the mug is still upright and resting on the table (z=0.741, up_z=+1.00) with the right gripper open (actual 1.00) but only one finger in contact, i.e. the gripper is laterally offset from the mug's cylindrical body. Closing at step 203 from this offset pose wedges the mug and lets it pivot (19mm in-ee drift, 5deg) and then rotate to horizontal during the lift, making a rack hook-up impossible. Preventive action: before closing, re-center the right gripper over the mug's cylindrical body so both fingers straddle it symmetrically (2-finger contact, no single-finger pre-contact), then close and verify up_z stays ~1.0 through lift-off."
+  },
+  "recovery_path": {
+    "t_recovery": 640,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=640 the mug is still on the tabletop at [+0.124,+0.172,+0.778] with contacts [table, rack], but up_z=+0.018, i.e. it is lying on its side rather than upright, and it is leaning against the rack fixture. The head and right-wrist views confirm the mug is tipped horizontally beside the rack base with the right gripper closed (cmd 1.00, actual 0.98) and no mug contact. It is inside the reachable workspace and not off the table, but the tipped pose plus proximity to the rack requires downstream privileged planner verification before a re-grasp.",
+    "recovery_think": "Open the right gripper (currently closed and parked beside the mug), then re-approach the mug's cylindrical body from the side rather than the rim, grasp it symmetrically with both fingers, lift and rotate it back to upright (up_z ~ 1.0), and only then re-attempt the rack hook-up with the handle oriented toward the rack peg."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 640,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 56,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.0
+        },
+        {
+          "step": 116,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.014,
+          "curr_val": 0.99
+        }
+      ],
+      "right": [
+        {
+          "step": 202,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.997,
+          "curr_val": 0.007
+        },
+        {
+          "step": 301,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 0.976
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          0.1241,
+          0.172,
+          0.7782
+        ],
+        "delta_xyz_norm": 0.3705,
+        "up_z_at_t_now": 0.0219
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2332,
+          0.1341,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 91095,
+    "completion": 39962,
+    "total": 131057
+  },
+  "total_latency_sec": 724.994,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

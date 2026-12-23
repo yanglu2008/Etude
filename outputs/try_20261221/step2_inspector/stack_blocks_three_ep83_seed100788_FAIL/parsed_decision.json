@@ -1,0 +1,187 @@
+{
+  "episode_name": "stack_blocks_three_ep83_seed100788_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100788,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 480,
+  "t_now": 544,
+  "trigger_reason": "progress_stall(window_gain=-0.049, win_delta=-0.014, curr=0.784)",
+  "queries_used": 4,
+  "max_queries": 12,
+  "truncated_turns": 1,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        310,
+        345
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        316,
+        340
+      ],
+      "steps": [
+        316,
+        324,
+        332,
+        340
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        500,
+        544
+      ],
+      "steps": [
+        500,
+        515,
+        529,
+        544
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_physics",
+      "range": [
+        505,
+        544
+      ],
+      "stride": 6
+    }
+  ],
+  "causal_path": {
+    "t_cause": 316,
+    "failure_event_window": [
+      317,
+      337
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "At steps 317-324 and 330-332 the left gripper's single finger (Lf1) contacted the blue block3 while the gripper was still fully open (L_cmd/act=1.00/1.00) and descending, and at steps 333-337 block3 was violently disturbed while unheld: net_dpos=325.9mm, net_drot=96.1deg, up_z 1.00 -> -0.11 with finger_touch=True. Physics confirms block3's up_z collapsed from +1.00 at step 332 to -0.83 at step 333 and settled at 0.00, i.e. the block was knocked over and shoved ~0.33m to [-0.262,+0.254] instead of being grasped. The left-wrist view at step 340 shows the blue block gone from the gripper's field, and the subsequent steps 349-544 (empty close at 349, slip on block2 at 453-466, open at 507) never recover it, leaving the required 'blue on green' stack unbuilt and progress decaying from 0.879 to 0.784.",
+    "counterfactual_think": "At step 316 the blue block3 is still upright (up_z=+1.00) and resting on the table at its original location, with the left gripper open (cmd=act=1.00) and hovering just above it; the green-on-red stack is already complete. The very next step the open finger tip clips the block's top edge and topples it 96 degrees and 326mm away, permanently breaking the blue-on-green subgoal. A preventive action at step 316 would be to re-center the left gripper over block3 and descend vertically with the fingers straddling the block before closing, avoiding the single-finger side contact."
+  },
+  "recovery_path": {
+    "t_recovery": 544,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=544 the red block1 (z=0.765, up_z=+1.00, on table) and green block2 (z=0.815, up_z=+1.00, resting on block1) form a clean, stable two-block stack at the table center, and the left gripper is open and clear above it. The blue block3 is still on the tabletop (contacts=[table], z=0.765) but lies tipped on its side (up_z=0.000) at [-0.262,+0.254], ~0.33m from the center and near the far-left edge of the workspace, partially occluded by the arm in the head view; it is not off the table, but its inverted pose and edge proximity require privileged planner verification before a re-grasp.",
+    "recovery_think": "Leave the completed green-on-red stack untouched. Move the left arm to the blue block's current location [-0.262,+0.254], first re-orient the gripper to match the block's 90-degree tipped pose (or use a two-finger pinch on the exposed side faces) to right the block, then carry it back to the center and place it on top of the green block at z~0.865."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 544,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 198,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.015
+        },
+        {
+          "step": 265,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.001,
+          "curr_val": 1.0
+        },
+        {
+          "step": 348,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.005
+        },
+        {
+          "step": 506,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.012,
+          "curr_val": 1.0
+        }
+      ],
+      "right": [
+        {
+          "step": 55,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.992,
+          "curr_val": 0.036
+        },
+        {
+          "step": 119,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 0.987
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          -0.0041,
+          -0.1381,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2444,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          -0.0066,
+          -0.1413,
+          0.815
+        ],
+        "delta_xyz_norm": 0.1995,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          -0.2616,
+          0.2536,
+          0.765
+        ],
+        "delta_xyz_norm": 0.3285,
+        "up_z_at_t_now": 0.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 44509,
+    "completion": 20587,
+    "total": 65096
+  },
+  "total_latency_sec": 217.574,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

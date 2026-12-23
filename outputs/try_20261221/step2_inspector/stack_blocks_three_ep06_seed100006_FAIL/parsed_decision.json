@@ -1,0 +1,302 @@
+{
+  "episode_name": "stack_blocks_three_ep06_seed100006_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100006,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 384,
+  "t_now": 512,
+  "trigger_reason": "progress_stall(window_gain=-0.075, win_delta=-0.043, curr=0.773)",
+  "queries_used": 11,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        330,
+        360
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        395,
+        440
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        400,
+        435
+      ],
+      "steps": [
+        400,
+        407,
+        414,
+        421,
+        428,
+        435
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        330,
+        345
+      ],
+      "steps": [
+        330,
+        335,
+        340,
+        345
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        395,
+        420
+      ],
+      "steps": [
+        395,
+        403,
+        412,
+        420
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        360,
+        400
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        410,
+        425
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_physics",
+      "range": [
+        310,
+        340
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        345
+      ],
+      "steps": [
+        300,
+        309,
+        318,
+        327,
+        336,
+        345
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 5,
+      "tool": "inspect_physics",
+      "range": [
+        470,
+        512
+      ],
+      "stride": 3
+    },
+    {
+      "turn": 6,
+      "tool": "inspect_frames",
+      "range": [
+        425,
+        440
+      ],
+      "steps": [
+        425,
+        430,
+        435,
+        440
+      ],
+      "wrists": true
+    }
+  ],
+  "causal_path": {
+    "t_cause": 337,
+    "failure_event_window": [
+      338,
+      342
+    ],
+    "failure_mechanism": "off_center_or_unstable_grasp",
+    "evidence_summary": "Steps 316-337: the left gripper approached the blue block3 on the table with only 1-finger contact (Lf1) and shoved it 15-39 mm in-EE (steps 320-328), i.e. an off-center approach. At step 338 L_grip CLOSE (cmd 1.00->0.01, actual 0.85->0.64) fired while block3 was still resting on the table (table=True), and at steps 339-342 block3 pivoted 26.1 deg in yaw and drifted 16.1 mm inside the closed gripper (in_ee_drot=26.1deg, up_z stayed 1.00). The yaw-rotated block was then carried to the stack (z peak 0.913 at step 394), pressed onto block2 at step 403 (block3 z=0.877 vs block2 z=0.815, overlapping), and when L_grip OPEN at steps 415-416 both block2 and block3 were disturbed (up_z 1.00->0.86/0.98), collapsing at steps 429-434 (block2 up_z->-1.00, block3 up_z->0.00).",
+    "counterfactual_think": "At step 337 the left gripper is still fully open (cmd/actual 1.00) and block3 sits upright on the table (up_z=+1.00, z=0.765) with only one finger touching it, so the grasp is still correctable. Closing from this off-center pose wedges the cube by its corners and produces the 26 deg in-gripper pivot, which propagates into a misaligned, unstable placement on the green block and the stack collapse at steps 417-434. Preventive action: re-center the gripper over block3 (and align yaw) before issuing the CLOSE at step 338."
+  },
+  "recovery_path": {
+    "t_recovery": 512,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=512 all three blocks are still on the table inside the reachable workspace (block1 red upright up_z=+1.00 at [-0.001,-0.140]; block2 green inverted up_z=-1.00 at [-0.120,-0.138]; block3 blue on its side up_z=0.00 at [-0.036,+0.078]), so nothing has fallen off the table. However block2 and block3 are not in upright stacking orientation (up_z=-1.00 and 0.00), and the left gripper is still wedged closed on block3 with only 1-finger contact and a cmd/actual mismatch (cmd 0.51 vs actual 0.18 at step 503), so the gripper must be freed and the blocks re-oriented before restacking.",
+    "recovery_think": "First command a full left-gripper open to release the wedged fingers from block3 (cmd 0.51 vs actual 0.18 at step 503), then re-grasp block3 (up_z=0.00, lying on its side) and block2 (up_z=-1.00, inverted) with centered, yaw-aligned grasps, re-orient both upright, and restack blue on green on red at the center."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 512,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 198,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.023
+        },
+        {
+          "step": 199,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.023,
+          "curr_val": 0.744
+        },
+        {
+          "step": 200,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.744,
+          "curr_val": 0.213
+        },
+        {
+          "step": 265,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.004,
+          "curr_val": 0.998
+        },
+        {
+          "step": 337,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.005
+        },
+        {
+          "step": 415,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.099,
+          "curr_val": 1.0
+        },
+        {
+          "step": 492,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.999,
+          "curr_val": 0.224
+        },
+        {
+          "step": 502,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.007,
+          "curr_val": 0.508
+        },
+        {
+          "step": 503,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.508,
+          "curr_val": 0.006
+        }
+      ],
+      "right": [
+        {
+          "step": 57,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.453
+        },
+        {
+          "step": 119,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.0,
+          "curr_val": 1.0
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          -0.001,
+          -0.1395,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2282,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          -0.1197,
+          -0.1385,
+          0.765
+        ],
+        "delta_xyz_norm": 0.0748,
+        "up_z_at_t_now": -1.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          -0.0357,
+          0.0783,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2443,
+        "up_z_at_t_now": 0.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 114222,
+    "completion": 29918,
+    "total": 144140
+  },
+  "total_latency_sec": 662.499,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

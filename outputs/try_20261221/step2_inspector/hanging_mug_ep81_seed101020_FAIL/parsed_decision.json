@@ -1,0 +1,188 @@
+{
+  "episode_name": "hanging_mug_ep81_seed101020_FAIL",
+  "task_name": "hanging_mug",
+  "seed": 101020,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 384,
+  "t_now": 544,
+  "trigger_reason": "progress_stall(window_gain=-0.036, win_delta=-0.034, curr=0.896)",
+  "queries_used": 7,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        150,
+        220
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        160,
+        220
+      ],
+      "steps": [
+        160,
+        180,
+        200,
+        220
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        40,
+        140
+      ],
+      "stride": 3
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        500,
+        544
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        170,
+        190
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_frames",
+      "range": [
+        172,
+        186
+      ],
+      "steps": [
+        172,
+        177,
+        181,
+        186
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 4,
+      "tool": "inspect_frames",
+      "range": [
+        520,
+        544
+      ],
+      "steps": [
+        520,
+        532,
+        544
+      ],
+      "wrists": false
+    }
+  ],
+  "causal_path": {
+    "t_cause": 177,
+    "failure_event_window": [
+      177,
+      184
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "At steps 166-177 the right arm descended onto the still-upright mug (up_z=+1.00, z=0.740) with its gripper fully OPEN (R_cmd/act=1.00/1.00), contacting the mug with a single finger (Rf1/Rf2). At step 178 the mug was violently knocked over: up_z jumped +1.00 -> -0.24 -> -0.81 (step 179), z rose to 0.841, and in-ee drift spiked to 138mm/152deg, settling at up_z ~ -0.05 (lying on its side) by step 184. Head and right-wrist frames at steps 177/181/186 confirm the open right gripper sweeping the mug from upright to lying flat. All later right-arm attempts (step 237 close with touching=none, actual 0.18; steps 337-384, 417-487, 511-544) only graze the tipped mug with 1 finger and never re-grasp it, producing the progress stall.",
+    "counterfactual_think": "At step 177 the mug is still upright and stable on the table (up_z=+1.00, z=0.740) with the right gripper fully open and already grazing its rim (Rf2 contact). Continuing the open-gripper descent at step 178 sweeps the mug over, irreversibly tipping it to up_z~-0.05 and making all subsequent grasps fail. Preventive action: halt/retract the right arm at step 177, re-align so the open fingers straddle the mug body (not the rim) before descending, and close the gripper on the mug while it is still upright."
+  },
+  "recovery_path": {
+    "t_recovery": 544,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=544 the mug is still on the tabletop at [-0.047, +0.069, +0.777], well inside the reachable workspace and far from the table edge, with the right gripper touching it (R_grip 1f, table contact). However up_z@t_now = -0.054, i.e. the mug is lying on its side (tipped ~90 deg from upright), so it is not in a normal stable pose and requires re-grasp plus re-orientation before it can be attached to the rack at [+0.298, +0.147, +0.741].",
+    "recovery_think": "The mug is reachable and on the table but lying on its side (up_z=-0.054). Recovery: open the right gripper, back off, then approach the tipped mug from above/side to grasp its cylindrical body (or rim) with both fingers, lift, rotate it back to upright (up_z~+1.0), and only then transport it to the dark gray rack for attachment."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 544,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 52,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.996,
+          "curr_val": 0.03
+        },
+        {
+          "step": 120,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.008,
+          "curr_val": 0.983
+        }
+      ],
+      "right": [
+        {
+          "step": 236,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.974,
+          "curr_val": 0.4
+        },
+        {
+          "step": 382,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 1.0
+        }
+      ]
+    },
+    "objects": {
+      "mug": {
+        "xyz_at_t_now": [
+          -0.0468,
+          0.0687,
+          0.7768
+        ],
+        "delta_xyz_norm": 0.2074,
+        "up_z_at_t_now": -0.0533
+      },
+      "rack": {
+        "xyz_at_t_now": [
+          0.2976,
+          0.1469,
+          0.741
+        ],
+        "delta_xyz_norm": 0.0,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 50061,
+    "completion": 15429,
+    "total": 65490
+  },
+  "total_latency_sec": 453.047,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}

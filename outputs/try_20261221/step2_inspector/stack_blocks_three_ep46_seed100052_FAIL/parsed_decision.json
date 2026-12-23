@@ -1,0 +1,214 @@
+{
+  "episode_name": "stack_blocks_three_ep46_seed100052_FAIL",
+  "task_name": "stack_blocks_three",
+  "seed": 100052,
+  "model": "deepseek-flash",
+  "protocol": "privileged_physics_multiview_single_stage",
+  "physics_source": "stored_zero_replay",
+  "t_stall": 480,
+  "t_now": 640,
+  "trigger_reason": "progress_stall(window_gain=-0.023, win_delta=0.027, curr=0.772)",
+  "queries_used": 5,
+  "max_queries": 12,
+  "truncated_turns": 0,
+  "queried_windows": [
+    {
+      "turn": 1,
+      "tool": "inspect_physics",
+      "range": [
+        320,
+        352
+      ],
+      "stride": 1
+    },
+    {
+      "turn": 1,
+      "tool": "inspect_frames",
+      "range": [
+        325,
+        340
+      ],
+      "steps": [
+        325,
+        330,
+        335,
+        340
+      ],
+      "wrists": true
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_physics",
+      "range": [
+        300,
+        330
+      ],
+      "stride": 2
+    },
+    {
+      "turn": 2,
+      "tool": "inspect_frames",
+      "range": [
+        300,
+        330
+      ],
+      "steps": [
+        300,
+        310,
+        320,
+        330
+      ],
+      "wrists": false
+    },
+    {
+      "turn": 3,
+      "tool": "inspect_physics",
+      "range": [
+        630,
+        640
+      ],
+      "stride": 2
+    }
+  ],
+  "causal_path": {
+    "t_cause": 328,
+    "failure_event_window": [
+      329,
+      335
+    ],
+    "failure_mechanism": "collision_or_knock_over",
+    "evidence_summary": "At steps 329-335 the descending left gripper made single-finger contact (Lf1) with the upright blue block3 and knocked it over: physics shows up_z 1.00 (step 332) -> +0.74 (333) -> -0.16 (334) -> 0.16 (335), a 78.7 deg rotation with 30.6 mm displacement while the gripper was still open (L_cmd=1.00). The left-wrist view at step 325 already shows the blue block filling the frame off-center, confirming a misaligned approach before contact. Every later grasp attempt (CLOSE at 348, 417, 545) then produced in-gripper slip/pivot (349-363, 435-436, 481-487, 545-547, 614-619) and CMD/ACTUAL wedging mismatches (414, 543), leaving block3 lying on its side (up_z=-0.000) at t_now while red/green are already stacked.",
+    "counterfactual_think": "At step 328 the blue block3 is still upright (up_z=+1.00) and resting on the table at (-0.215,+0.017), with the left gripper open (cmd/act=1.00) and hovering just above it after a misaligned descent. Continuing the descent as-is drives one finger into the block's top edge, tipping it 90 deg onto its side and making all subsequent top-down grasps slip and wedge. Preventive action: pause at step 328, re-center the open gripper over the block's centroid (correcting the lateral offset visible in the wrist view) and descend vertically with both fingers straddling the block before closing."
+  },
+  "recovery_path": {
+    "t_recovery": 640,
+    "recovery_feasibility": "uncertain",
+    "recovery_rationale": "At t_now=640 the blue block3 is still on the tabletop (z=0.765, contacts=[table]) at (-0.215,+0.017), well inside the reachable workspace and clear of the red/green stack, but it is lying on its side with up_z=-0.000 (tipped ~90 deg), so a standard top-down grasp is not directly applicable. The left gripper is currently closed (cmd 0.00, actual 0.18) and parked over the completed red/green stack, so it must first be opened and re-approached.",
+    "recovery_think": "Open the left gripper fully to clear the current wedged state, then re-approach the tipped blue block from above with a yaw aligned to its new 90-deg-rotated faces (or a side-approach grasp on the exposed flat faces), lift, and carry it to the center. Because the block is on its side, the downstream planner should verify finger clearance and grasp width before committing."
+  },
+  "generic_state_summary": {
+    "snapshot_step_used": 640,
+    "gripper_transitions": {
+      "left": [
+        {
+          "step": 200,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.976,
+          "curr_val": 0.072
+        },
+        {
+          "step": 275,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.006,
+          "curr_val": 0.936
+        },
+        {
+          "step": 347,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.004
+        },
+        {
+          "step": 413,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.306,
+          "curr_val": 0.645
+        },
+        {
+          "step": 416,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 1.0,
+          "curr_val": 0.003
+        },
+        {
+          "step": 542,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.038,
+          "curr_val": 0.996
+        },
+        {
+          "step": 544,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.999,
+          "curr_val": 0.002
+        }
+      ],
+      "right": [
+        {
+          "step": 57,
+          "transition": "OPEN->CLOSE",
+          "prev_val": 0.998,
+          "curr_val": 0.0
+        },
+        {
+          "step": 118,
+          "transition": "CLOSE->OPEN",
+          "prev_val": 0.002,
+          "curr_val": 0.936
+        }
+      ]
+    },
+    "objects": {
+      "block1": {
+        "xyz_at_t_now": [
+          -0.0046,
+          -0.1293,
+          0.765
+        ],
+        "delta_xyz_norm": 0.2048,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "block2": {
+        "xyz_at_t_now": [
+          -0.0139,
+          -0.1241,
+          0.815
+        ],
+        "delta_xyz_norm": 0.2975,
+        "up_z_at_t_now": 1.0,
+        "solid_color_rgb": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      },
+      "block3": {
+        "xyz_at_t_now": [
+          -0.2145,
+          0.017,
+          0.765
+        ],
+        "delta_xyz_norm": 0.071,
+        "up_z_at_t_now": -0.0,
+        "solid_color_rgb": [
+          0.0,
+          0.0,
+          1.0
+        ]
+      }
+    }
+  },
+  "total_tokens": {
+    "prompt": 40255,
+    "completion": 6369,
+    "total": 46624
+  },
+  "total_latency_sec": 124.928,
+  "physics_extract_sec": 0.0,
+  "_validation": {
+    "submitted": true,
+    "t_cause_lt_t_now": true,
+    "t_cause_grounded": true,
+    "event_window_valid": true,
+    "causal_text_present": true,
+    "t_recovery_eq_t_now": true,
+    "feasibility_valid": true,
+    "recovery_think_rule_ok": true,
+    "all_valid": true
+  }
+}
