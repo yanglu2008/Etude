@@ -16,20 +16,21 @@ from etude.vla_train.just_causal.common.backbone import (
     DEFAULT_EXPERT_CONFIG,
     DEFAULT_VLACT_ROOT,
     apply_route_b_lora,
+    device_autocast,
     expert_forward_masked,
     load_base_qwen_pi_v4,
     load_trainable_checkpoint,
+    resolve_inference_config,
 )
 from etude.vla_train.just_causal.common.tokens import (
     ACTION_START_TOKEN_ID,
-    DEFAULT_COT_PROMPT,
-    DEFAULT_IMAGE_BUCKETS,
     THINK_END_TOKEN_ID,
     THINK_START_TOKEN_ID,
     format_vla_prompt,
     resize_rgb_to_bucket,
+    resolve_vlact_checkpoint_profile,
     strip_think_tags,
-    vlact_wrap_to_robotwin_actions,
+    vlact_to_robotwin_actions,
 )
 from .model import SingleStepCausalVLA
 
@@ -49,7 +50,7 @@ def prefill_with_suffix_ids(
     full_mask = torch.cat(
         [user_enc["attention_mask"], torch.ones_like(suffix, dtype=user_enc["attention_mask"].dtype)], dim=1
     )
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with device_autocast(device, torch.bfloat16):
         out = vlm(
             input_ids=full_ids,
             attention_mask=full_mask,
@@ -79,7 +80,7 @@ def decode_kv_cached_suffix(
     single-pass prefill over the chosen suffix (`[<|action_start|>]` or `[<think>, ..., </think>, <|action_start|>]`).
     """
     device = user_enc["input_ids"].device
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with device_autocast(device, torch.bfloat16):
         prefill = vlm(
             **user_enc,
             use_cache=True,
@@ -111,7 +112,7 @@ def decode_kv_cached_suffix(
         cur_mask = torch.cat([cur_mask, torch.ones((1, 1), dtype=cur_mask.dtype, device=device)], dim=1)
         cache_pos = torch.tensor([cur_len], dtype=torch.long, device=device)
         cur_len += 1
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with device_autocast(device, torch.bfloat16):
             step_out = vlm(
                 input_ids=tok,
                 attention_mask=cur_mask,
@@ -169,10 +170,11 @@ class SingleStepThinkPolicy:
         think_threshold: Optional[float] = None,
         attn_implementation: Optional[str] = None,
     ) -> None:
-        cfg_path = config_path or DEFAULT_CONFIG_PATH
-        cfg = yaml.safe_load(Path(cfg_path).read_text(encoding="utf-8"))
+        cfg, _ckpt_meta = resolve_inference_config(trained_ckpt, config_path, DEFAULT_CONFIG_PATH)
         m_cfg = cfg.get("model", {})
         inf_cfg = cfg.get("inference", {})
+        self.cfg = cfg
+        self.ckpt_profile = resolve_vlact_checkpoint_profile(ckpt_dir)
         self.device = torch.device(device)
         self.think_threshold = think_threshold if think_threshold is not None else inf_cfg.get("think_threshold")
         self.max_think_tokens = int(inf_cfg.get("max_think_tokens", 80))
@@ -212,14 +214,23 @@ class SingleStepThinkPolicy:
         *,
         exec_steps: int = 32,
         forced_think_override: Optional[str] = None,
+        qpos: Optional[np.ndarray] = None,
+        **kwargs: Any,
     ) -> Dict[str, Any]:
-        del exec_steps
+        del exec_steps, qpos, kwargs
         t0 = time.perf_counter()
         qpi = self.model.qwen_pi
         vlm = qpi.qwen_vl_interface.model
 
-        pil_imgs = [resize_rgb_to_bucket(im, DEFAULT_IMAGE_BUCKETS) for im in images_rgb]
-        prompt = format_vla_prompt(instruction, DEFAULT_COT_PROMPT)
+        pil_imgs = [
+            resize_rgb_to_bucket(im, self.ckpt_profile.image_buckets, self.ckpt_profile.image_size)
+            for im in images_rgb
+        ]
+        prompt = format_vla_prompt(
+            instruction,
+            self.ckpt_profile.cot_prompt,
+            control_frequency=self.ckpt_profile.control_frequency,
+        )
         msg = [{"role": "user", "content": [{"type": "image", "image": im} for im in pil_imgs] + [{"type": "text", "text": prompt}]}]
         enc = self.processor.apply_chat_template(
             [msg],
@@ -247,7 +258,7 @@ class SingleStepThinkPolicy:
         proj_dtype = next((p.dtype for p in qpi.prefix_proj.parameters()), h_full.dtype)
         prefix_hidden = qpi.prefix_proj(h_full.to(dtype=proj_dtype))
 
-        with torch.autocast("cuda", dtype=torch.float32):
+        with device_autocast(self.device, torch.float32):
             dtype = prefix_hidden.dtype
             x_t = torch.randn(1, qpi.action_horizon, qpi.action_dim, device=self.device, dtype=dtype)
             n_steps = int(qpi.num_inference_timesteps)
@@ -258,7 +269,7 @@ class SingleStepThinkPolicy:
                 v_pred = expert_forward_masked(qpi, x_t, prefix_hidden, time_cond, prefix_mask=None)
                 x_t = x_t + dt * v_pred
 
-        acts_rt = vlact_wrap_to_robotwin_actions(x_t[0].detach().float().cpu().numpy())
+        acts_rt = vlact_to_robotwin_actions(x_t[0].detach().float().cpu().numpy(), profile=self.ckpt_profile)
         return {
             "actions_robotwin": acts_rt,
             "mode": mode,

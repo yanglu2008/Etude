@@ -234,7 +234,15 @@ def record_clean_pass(
         )
 
     integrity_passed = len(integrity_errors) == 0
-    hard_gate_passed = bool(pass2_plan_success and pass2_check_success and integrity_passed)
+    settled_ok = bool(settle_info.get("pass2_settled_success", False))
+    grippers_clear_ok = bool(settle_info.get("pass2_grippers_clear", False))
+    hard_gate_passed = bool(
+        pass2_plan_success
+        and pass2_check_success
+        and settled_ok
+        and grippers_clear_ok
+        and integrity_passed
+    )
 
     # Save golden rescue_traj.pt ONLY if hard gate passed and path provided
     saved_traj_str: Optional[str] = None

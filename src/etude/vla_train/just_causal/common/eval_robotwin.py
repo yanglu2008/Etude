@@ -42,9 +42,10 @@ class EvalPolicyProtocol(Protocol):
         *,
         exec_steps: int = 32,
         forced_think_override: Optional[str] = None,
+        qpos: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Return dict with `actions_robotwin (32,14)`, `mode` ('action'|'think_trigger'|'think_persist'),
-        `think_text`, `think_prob`, `elapsed_steps`, `latency_sec`."""
+        `think_text`, `think_prob`, `elapsed_steps`, `latency_sec` (and optional `exec_steps`, `continue_prob`)."""
         ...
 
 
@@ -87,7 +88,8 @@ def load_eval_policy(
             def reset(self) -> None:
                 pass
 
-            def act(self, images_rgb, instruction, *, exec_steps=32, forced_think_override=None):
+            def act(self, images_rgb, instruction, *, exec_steps=32, forced_think_override=None, qpos=None, **kwargs):
+                del exec_steps, forced_think_override, qpos, kwargs
                 t0 = time.perf_counter()
                 acts, _ = base.predict_chunk_and_feature(images_rgb, instruction)
                 return {
@@ -129,6 +131,17 @@ def load_eval_policy(
             think_threshold=think_threshold,
         )
 
+    if variant == "dual_mode":
+        from etude.vla_train.just_causal.dual_mode.policy import DualModePolicy
+
+        assert trained_ckpt is not None
+        return DualModePolicy(
+            trained_ckpt=trained_ckpt,
+            config_path=config_path,
+            device=device,
+            think_threshold=think_threshold,
+        )
+
     raise ValueError(f"Unknown eval variant: {variant}")
 
 
@@ -161,6 +174,7 @@ class RemoteEvalPolicyClient:
         *,
         exec_steps: int = 32,
         forced_think_override: Optional[str] = None,
+        qpos: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         body = pickle.dumps(
             {
@@ -169,6 +183,7 @@ class RemoteEvalPolicyClient:
                 "instruction": str(instruction),
                 "exec_steps": int(exec_steps),
                 "forced_think_override": forced_think_override,
+                "qpos": None if qpos is None else np.asarray(qpos, dtype=np.float32),
             },
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -300,22 +315,31 @@ def evaluate_on_robotwin(
                     np.asarray(cams["left_camera"]["rgb"], dtype=np.uint8),
                     np.asarray(cams["right_camera"]["rgb"], dtype=np.uint8),
                 ]
-                pred = policy.act(imgs_rgb, instruction, exec_steps=exec_steps)
+                qpos_vec = (
+                    np.asarray(obs["joint_action"]["vector"], dtype=np.float32)
+                    if isinstance(obs.get("joint_action"), dict) and "vector" in obs["joint_action"]
+                    else None
+                )
+                pred = policy.act(imgs_rgb, instruction, exec_steps=exec_steps, qpos=qpos_vec)
                 actions = pred["actions_robotwin"]
                 mode = str(pred.get("mode", "action"))
                 think_txt = str(pred.get("think_text", ""))
+                chunk_exec_budget = int(pred.get("exec_steps", exec_steps))
+                n_exec = min(chunk_exec_budget, int(actions.shape[0]), ep_max_steps - step)
                 chunk_logs.append(
                     {
                         "step": step,
                         "mode": mode,
+                        "exec_steps": n_exec,
                         "think_prob": float(pred.get("think_prob", 0.0)),
+                        "continue_prob": float(pred.get("continue_prob", 0.0)),
+                        "early_exited": bool(pred.get("early_exited", False)),
                         "elapsed_steps": int(pred.get("elapsed_steps", 0)),
                         "think_text": think_txt,
                         "latency_sec": float(pred.get("latency_sec", 0.0)),
                     }
                 )
 
-                n_exec = min(int(exec_steps), int(actions.shape[0]), ep_max_steps - step)
                 for k in range(n_exec):
                     if record_this_video and (k % 2 == 0):
                         head = capture_head_rgb(task_env)
@@ -451,7 +475,11 @@ def merge_shard_summaries(output_dir: Path, variant: str, task_name: str, task_c
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Unified RoboTwin closed-loop evaluator for just_causal variants.")
-    parser.add_argument("--variant", choices=["base_vla", "pure_distillation", "single_step_think", "persistent_think"], required=True)
+    parser.add_argument(
+        "--variant",
+        choices=["base_vla", "pure_distillation", "single_step_think", "persistent_think", "dual_mode"],
+        required=True,
+    )
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--task", type=str, required=True)

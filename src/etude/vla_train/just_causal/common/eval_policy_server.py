@@ -22,6 +22,8 @@ from .eval_robotwin import load_eval_policy
 
 
 def _snapshot_latch(policy: Any) -> Optional[Dict[str, Any]]:
+    if hasattr(policy, "get_session_state"):
+        return policy.get_session_state()
     if not hasattr(policy, "_cached_think_ids"):
         return None
     ids = getattr(policy, "_cached_think_ids", None)
@@ -35,6 +37,9 @@ def _snapshot_latch(policy: Any) -> Optional[Dict[str, Any]]:
 
 
 def _restore_latch(policy: Any, state: Optional[Dict[str, Any]]) -> None:
+    if hasattr(policy, "set_session_state"):
+        policy.set_session_state(state)
+        return
     if not hasattr(policy, "_cached_think_ids"):
         return
     if state is None:
@@ -132,6 +137,7 @@ def serve(
                     instruction = str(payload["instruction"])
                     exec_steps = int(payload.get("exec_steps", 32))
                     forced_think_override = payload.get("forced_think_override", None)
+                    qpos = payload.get("qpos", None)
                     with lock:
                         _restore_latch(policy, sessions.get(sid))
                         pred = policy.act(
@@ -139,6 +145,7 @@ def serve(
                             instruction,
                             exec_steps=exec_steps,
                             forced_think_override=forced_think_override,
+                            qpos=qpos,
                         )
                         sessions[sid] = _snapshot_latch(policy)
                         stats["calls"] += 1
@@ -161,7 +168,11 @@ def serve(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Resident GPU policy server for multi-worker RoboTwin evaluation.")
-    parser.add_argument("--variant", choices=["base_vla", "pure_distillation", "single_step_think", "persistent_think"], required=True)
+    parser.add_argument(
+        "--variant",
+        choices=["base_vla", "pure_distillation", "single_step_think", "persistent_think", "dual_mode"],
+        required=True,
+    )
     parser.add_argument("--ckpt", type=Path, default=None)
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--device", type=str, default="cuda:0")

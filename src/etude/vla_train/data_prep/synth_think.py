@@ -54,7 +54,7 @@ Write 1 to 2 smooth, natural English sentences wrapped ONLY in `<think>...</thin
 ## STRICT FACTUAL & FORMATTING REDLINES (ZERO TOLERANCE)
 1. Output ONLY `<think>...</think>` with NO extra prose outside the tags and NO line breaks inside.
 2. **Exact Arm Fidelity**: Match the exact left/right arm(s) in the live scene state and verified action sequence. NEVER swap left and right arms, and NEVER mention an idle unused arm unless it acts in the verified action sequence.
-3. **Strict Action Fidelity**: Treat the verified clean action sequence as the SOLE ground truth of what preventive motion is taken. NEVER contradict it (for example, never say "keep closed and lift" if the sequence opens the gripper first), NEVER invent unexecuted actions, and NEVER describe already-completed stages as still pending.
+3. **Strict Action Fidelity**: Treat the verified clean action sequence as the SOLE ground truth of what preventive motion is taken. NEVER contradict it (for example, never say "keep closed and lift" if the sequence opens the gripper first, and NEVER write a self-contradiction like "closing now would pinch/miss ... so I should close the gripper" — when the sequence re-grasps an object, state clearly that the arm re-centers or repositions first before grasping), NEVER invent unexecuted actions, and NEVER describe already-completed stages as still pending.
 4. **Natural Idiomatic Phrasing**: Paraphrase the corrective action smoothly to match the physical manipulation in the task instruction (rather than parroting stiff log phrases like "align and place ... then release and retreat" or "shifts laterally" verbatim).
 5. **Natural Visual Object Names**: Refer to objects naturally by visible appearance/name (matching the task instruction and scene), NEVER by raw simulator IDs like `block1`, `block2`, or `block3`.
 6. **Zero Technical Artifacts**: NEVER use square brackets `[]`, arrows `->`/`→`, colons `:`, numbering (`(1)`, `1.`), bullet points, coordinates, step numbers, or simulator/tool/field names.
@@ -334,7 +334,9 @@ def summarize_clean_trace_natural(
             obj = _lbl(args.get("object_id", "object"))
             lift_dz = _safe_float(args.get("lift_dz"), 0.0)
             lift_str = " and lifts it" if lift_dz > 0.0 else ""
-            events.append((arm, "grasp", f"{arm_str} grasps {obj}{lift_str}"))
+            events.append(
+                (arm, "grasp", f"{arm_str} re-centers and re-approaches {obj} for a secure centered grasp{lift_str}")
+            )
             if arm in cur_grip:
                 cur_grip[arm] = 0.0
         elif name == "place_object":
@@ -491,6 +493,28 @@ def validate_vla_think_sentence(
             errors.append("mentions left arm/gripper even though only right arm is active in scene/trace")
         if "right" not in allowed_arms and re.search(r"\bright\s+(?:arm|gripper|hand|wrist|fingers?)\b", inner, flags=re.IGNORECASE):
             errors.append("mentions right arm/gripper even though only left arm is active in scene/trace")
+
+    # Guard against self-contradictory "closing now would fail ... so I should close the gripper" without repositioning
+    premature_close_risk = re.search(
+        r"\b(?:closing\s+(?:now|immediately|from\s+here|at\s+this\s+angle|unchanged)|"
+        r"if\s+(?:it|i|the\s+(?:left\s+|right\s+)?(?:arm|gripper))\s+closes?\s+(?:now|immediately|here))\b",
+        inner,
+        flags=re.IGNORECASE,
+    )
+    direct_close_fix = re.search(
+        r"\b(?:i|it|the\s+(?:left\s+|right\s+)?(?:arm|gripper))\s+"
+        r"(?:should|will|must|need(?:s)?\s+to)\s+close\s+(?:the\s+)?(?:left\s+|right\s+)?(?:gripper|fingers?)\b",
+        inner,
+        flags=re.IGNORECASE,
+    )
+    reposition_cue = re.search(
+        r"\b(?:re-?center\w*|reposition\w*|re-?align\w*|re-?approach\w*|shift\w*|adjust\w*|"
+        r"move\w*|ease\w*|guide\w*|open\w*|back\s+off|clear\w*)\b",
+        inner,
+        flags=re.IGNORECASE,
+    )
+    if premature_close_risk and direct_close_fix and not reposition_cue:
+        errors.append("self-contradictory 'closing now fails -> close gripper' without repositioning/re-centering first")
 
     return len(errors) == 0, errors
 
