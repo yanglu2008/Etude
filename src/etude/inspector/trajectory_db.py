@@ -10,6 +10,7 @@ Plus an offline-only `extract_generic_state_summary()` helper (NEVER exposed to 
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -115,26 +116,40 @@ class TrajectoryDatabase:
         # Hard causal slice of actions: index `s` is the action executed at step `s` (transitioning s -> s+1).
         # Exposing strictly indices `[0, t_now - 1]` (steps 0 .. t_now-1) ensures ZERO future action leakage!
         all_actions = np.asarray(self._trace["executed_actions"], dtype=np.float32)
+        self.t_now = max(0, min(int(self.t_now), len(all_actions)))
+        if self.t_stall is not None:
+            self.t_stall = max(0, min(int(self.t_stall), self.t_now))
         self._causal_actions = all_actions[: self.t_now].copy()  # shape (t_now, 14)
 
         # Verify video frame count
         cap = cv2.VideoCapture(str(self.video_path))
-        self._num_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video: {self.video_path}")
+            self._num_video_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        finally:
+            cap.release()
+        if self._num_video_frames <= 0:
+            raise RuntimeError(f"Video contains no readable frames: {self.video_path}")
         self.max_causal_frame = min(self.t_now, self._num_video_frames - 1)
 
     def _decode_frames_causal(self, steps: Sequence[int]) -> Dict[int, np.ndarray]:
         """Decode exact RGB frames from `full_video.mp4`, strictly enforcing `step <= t_now`."""
         safe_steps = sorted(set(max(0, min(int(s), self.max_causal_frame)) for s in steps))
         cap = cv2.VideoCapture(str(self.video_path))
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to open video: {self.video_path}")
         out: Dict[int, np.ndarray] = {}
-        for st in safe_steps:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, st)
-            ok, bgr = cap.read()
-            if not ok:
-                raise RuntimeError(f"Failed decoding frame {st} from {self.video_path}")
-            out[st] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        cap.release()
+        try:
+            for st in safe_steps:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, st)
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    raise RuntimeError(f"Failed decoding frame {st} from {self.video_path}")
+                out[st] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        finally:
+            cap.release()
         return out
 
     def _extract_gripper_transitions_causal(self, threshold: float = 0.5) -> Dict[str, List[Dict[str, Any]]]:
@@ -201,28 +216,17 @@ class TrajectoryDatabase:
         else:
             grip_lines.append("  - No executed actions recorded before t_now.")
 
-        # 3. 7 coarse overview frames strictly in [0, t_now], always including 0, t_now (and t_stall if present)
-        base_pts = np.linspace(0, self.max_causal_frame, max(3, int(num_coarse_frames))).round().astype(int).tolist()
-        protected_list = [0, self.max_causal_frame]
+        # Sample the lead-up evenly and include the current frame for the recovery assessment.
+        overview_end = self.max_causal_frame
         if self.t_stall is not None:
-            protected_list.append(min(self.t_stall, self.max_causal_frame))
-        coarse_steps = sorted(set(protected_list + base_pts))
-        # Keep between 6 and 8 frames cleanly
-        protected = set(protected_list)
-        while len(coarse_steps) > 8:
-            # Drop the interior step closest to its neighbors (never drop protected anchors)
-            cands = [i for i, s in enumerate(coarse_steps) if s not in protected]
-            if not cands:
-                break
-            drop_i = min(
-                cands,
-                key=lambda i: min(coarse_steps[i] - coarse_steps[i - 1], coarse_steps[i + 1] - coarse_steps[i]),
-            )
-            coarse_steps.pop(drop_i)
+            overview_end = min(self.t_stall, overview_end)
+        overview_steps = np.linspace(0, overview_end, max(3, int(num_coarse_frames))).round().astype(int).tolist()
+        coarse_steps = sorted({*overview_steps, self.max_causal_frame})
 
         raw_imgs = self._decode_frames_causal(coarse_steps)
+        t_now_badge = self.max_causal_frame
         frames = [
-            (st, render_step_watermark(raw_imgs[st], step=st, t_stall=self.t_stall, t_now=self.t_now))
+            (st, render_step_watermark(raw_imgs[st], step=st, t_stall=self.t_stall, t_now=t_now_badge))
             for st in coarse_steps
         ]
 
@@ -272,7 +276,7 @@ class TrajectoryDatabase:
 
         raw_imgs = self._decode_frames_causal(steps)
         frames = [
-            (st, render_step_watermark(raw_imgs[st], step=st, t_stall=self.t_stall, t_now=self.t_now))
+            (st, render_step_watermark(raw_imgs[st], step=st, t_stall=self.t_stall, t_now=self.max_causal_frame))
             for st in steps
         ]
         return {
@@ -293,10 +297,24 @@ class TrajectoryDatabase:
         req_start, req_end, req_stride = int(start_step), int(end_step), int(stride)
         clamped_notes: List[str] = []
         max_act_idx = len(self._causal_actions) - 1  # == t_now - 1
+        if max_act_idx < 0:
+            note = f"No executed actions exist before t_now={self.t_now}."
+            return {
+                "requested": {"start_step": req_start, "end_step": req_end, "stride": req_stride},
+                "effective_range": [0, 0],
+                "effective_stride": max(1, req_stride),
+                "returned_steps": [],
+                "clamped_notes": [note],
+                "table_text": (
+                    "step | L_grip | R_grip | L_arm_dL2 | R_arm_dL2 | events\n"
+                    "-----+--------+--------+-----------+-----------+-------\n"
+                    f"({note})"
+                ),
+            }
 
-        if req_end > self.t_now:
+        if req_end > max_act_idx:
             clamped_notes.append(
-                f"CAUSAL GUARD: requested end_step={req_end} > t_now={self.t_now}; hard-clamped to {max_act_idx} (last executed action before t_now={self.t_now})."
+                f"CAUSAL GUARD: requested end_step={req_end} > last action index {max_act_idx} (t_now={self.t_now}); hard-clamped to {max_act_idx}."
             )
         if req_start > max_act_idx:
             clamped_notes.append(
@@ -369,7 +387,8 @@ class TrajectoryDatabase:
 
             for actor_name, pose_now in poses_now.items():
                 low = str(actor_name).lower()
-                if any(tok in low for tok in exclude_tokens):
+                tokens = set(t for t in re.split(r"[^a-z0-9]+", low) if t)
+                if tokens.intersection(exclude_tokens) or low in exclude_tokens:
                     continue
                 if actor_name not in poses0:
                     continue

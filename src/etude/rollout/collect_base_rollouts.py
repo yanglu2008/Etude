@@ -7,7 +7,9 @@ deterministic replay archive (`replay_trace.pt`, `meta.json`, `diag_curve.png`).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
+from multiprocessing import get_context
 import sys
 import time
 from pathlib import Path
@@ -24,18 +26,22 @@ ETUDE_ROOT = Path(__file__).resolve().parents[3]
 if str(ETUDE_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ETUDE_ROOT / "src"))
 
+from etude.inspector.physics_timeline import PhysicsStepRecorder
 from etude.progress import ProgressHead, ProgressStallMonitor, StallTriggerResult
 from etude.serving.vla_client import VLAServerClient
 from etude.sim import (
     RoboTwinContext,
     build_task_args,
-    capture_head_rgb,
+    capture_3cam_rgb,
     create_task_env,
     generate_instruction,
     snapshot_env_state,
 )
 from etude.sim.scene_objects import discover_scene_objects
 from etude.vla import VLActQwenPIPolicy
+
+
+SEED_CANDIDATES_PER_EPISODE = 15
 
 
 def _serialize_trigger(trig: StallTriggerResult) -> Dict[str, Any]:
@@ -126,12 +132,13 @@ def save_diag_curve(
     plt.close(fig)
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Collect full-frame Base VLA + ProgressHead rollouts on RoboTwin 2.0")
     parser.add_argument("--etude-root", type=str, default=str(ETUDE_ROOT))
     parser.add_argument("--task", type=str, default="hanging_mug")
     parser.add_argument("--task-config", type=str, default="demo_clean")
     parser.add_argument("--num-episodes", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=1, help="Independent simulator collection processes")
     parser.add_argument("--base-seed", type=int, default=100000)
     parser.add_argument("--cohort-summary", type=Path, help="Repeat the ordered seeds and exact instructions from an earlier rollout summary")
     parser.add_argument("--exec-steps", type=int, default=32)
@@ -148,6 +155,8 @@ def main() -> None:
     parser.add_argument("--plateau-tol", type=float, default=0.035)
     args = parser.parse_args()
 
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
     cohort = None
     if args.cohort_summary:
         stored = json.loads(args.cohort_summary.read_text(encoding="utf-8"))
@@ -156,12 +165,72 @@ def main() -> None:
         cohort = {int(row["seed"]): row["instruction"] for row in stored["episodes"]}
         if not cohort or len(cohort) != len(stored["episodes"]):
             parser.error("The cohort must contain unique seeds and one instruction per seed")
-        requested_episodes = len(cohort)
-        seed_candidates = cohort.keys()
-    else:
-        requested_episodes = args.num_episodes
-        seed_candidates = range(args.base_seed, args.base_seed + requested_episodes * 15)
+    elif args.num_episodes < 1:
+        parser.error("--num-episodes must be at least 1")
 
+    return 0 if collect_rollouts(args, cohort)["complete"] else 1
+
+
+def collect_rollouts(args: argparse.Namespace, cohort: Optional[Dict[int, str]] = None) -> Dict[str, Any]:
+    """Collect independent shards with disjoint seeds and publish a single ordered summary."""
+    expected = len(cohort) if cohort is not None else args.num_episodes
+    if expected < 1 or args.workers < 1:
+        raise ValueError("Rollout collection requires a positive episode count and worker count.")
+    num_workers = min(args.workers, expected)
+    per_worker, extra = divmod(expected, num_workers)
+    ordered_seeds = list(cohort) if cohort is not None else None
+    shards = []
+    offset = 0
+    for worker in range(num_workers):
+        count = per_worker + int(worker < extra)
+        if ordered_seeds is not None:
+            seeds = ordered_seeds[offset:offset + count]
+        else:
+            start = args.base_seed + offset * SEED_CANDIDATES_PER_EPISODE
+            seeds = range(start, start + count * SEED_CANDIDATES_PER_EPISODE)
+        shards.append((offset, count, seeds))
+        offset += count
+
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    episodes = []
+    peak_memory = []
+    worker_errors = []
+    # The RoboTwin and CUDA state must be created inside each new process.
+    with ProcessPoolExecutor(max_workers=num_workers, mp_context=get_context("spawn")) as pool:
+        futures = [pool.submit(_collect_shard, args, cohort, *shard) for shard in shards]
+        for (offset, count, _), future in zip(shards, futures):
+            try:
+                rows, peak = future.result()
+            except Exception as error:
+                worker_errors.append({"episode_offset": offset, "requested": count, "error": str(error)})
+                print(f"[Collect] Shard starting at episode {offset} failed: {error}", flush=True)
+            else:
+                episodes.extend(rows)
+                peak_memory.append(peak)
+
+    episodes.sort(key=lambda row: row["episode_idx"])
+    summary = _build_summary(args, episodes, max(peak_memory, default=0.0))
+    summary.update({
+        "num_workers": num_workers, "requested_episodes": expected,
+        "complete": len(episodes) == expected and not worker_errors, "worker_errors": worker_errors,
+    })
+    summary_path = out_dir / "summary.json"
+    summary_tmp = summary_path.with_suffix(".json.tmp")
+    summary_tmp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    summary_tmp.replace(summary_path)
+    print(
+        f"\n[Collect] Completed {len(episodes)}/{expected} episodes "
+        f"({summary['num_success']} SUCCESS, {summary['num_fail']} FAIL) with {num_workers} worker(s). "
+        f"Summary: {summary_path}", flush=True,
+    )
+    return summary
+
+
+def _collect_shard(
+    args: argparse.Namespace, cohort: Optional[Dict[int, str]], episode_offset: int,
+    requested_episodes: int, seed_candidates: range | list[int],
+) -> tuple[list[dict], float]:
     root = Path(args.etude_root).resolve()
     sim_root = root / "simulators" / "RoboTwin" / "simulator"
     vlact_root = root / "third_party" / "VLAct"
@@ -210,11 +279,12 @@ def main() -> None:
     for now_seed in seed_candidates:
         if collected >= requested_episodes:
             break
+        episode_idx = episode_offset + collected
         # 1. Official expert solvability check (matches eval_policy.py)
         with RoboTwinContext(sim_root):
             t_chk = time.perf_counter()
             try:
-                task_env.setup_demo(now_ep_num=collected, seed=now_seed, is_test=True, **task_args)
+                task_env.setup_demo(now_ep_num=episode_idx, seed=now_seed, is_test=True, **task_args)
                 ep_info = task_env.play_once()
                 solvable = bool(task_env.plan_success and task_env.check_success())
                 task_env.close_env()
@@ -241,7 +311,7 @@ def main() -> None:
             sim_root, args.task, ep_info, now_seed, instruction_type="seen"
         )
         print(
-            f"\n[Episode {collected+1:02d}/{requested_episodes}] seed={now_seed} "
+            f"\n[Episode {episode_idx:02d}] seed={now_seed} "
             f"(seed_check={time.perf_counter()-t_chk:.1f}s) | instr='{instruction}'",
             flush=True,
         )
@@ -261,12 +331,15 @@ def main() -> None:
 
         executed_actions: List[np.ndarray] = []
         full_video_frames: List[np.ndarray] = []
+        left_video_frames: List[np.ndarray] = []
+        right_video_frames: List[np.ndarray] = []
         chunk_steps: List[int] = []
         chunk_prog: List[float] = []
         chunk_delta: List[float] = []
         chunk_snapshots: List[Dict[str, Any]] = []
         all_triggers: List[StallTriggerResult] = []
         first_trigger: Optional[StallTriggerResult] = None
+        step_physics: Dict[str, Any] = {}
 
         t_ep0 = time.perf_counter()
         vla_time_total = 0.0
@@ -274,9 +347,10 @@ def main() -> None:
         frame_cap_time_total = 0.0
 
         with RoboTwinContext(sim_root):
-            task_env.setup_demo(now_ep_num=collected, seed=now_seed, is_test=True, **task_args)
+            task_env.setup_demo(now_ep_num=episode_idx, seed=now_seed, is_test=True, **task_args)
             task_env.set_instruction(instruction=instruction)
             scene_objects = discover_scene_objects(task_env)
+            physics_recorder = PhysicsStepRecorder(task_env, objects=scene_objects)
             step_lim = int(args.max_steps) if args.max_steps is not None else int(task_env.step_lim)
 
             chunk_idx = 0
@@ -290,6 +364,9 @@ def main() -> None:
                 cur_step = int(task_env.take_action_cnt)
                 if cur_step == 0 and len(full_video_frames) == 0:
                     full_video_frames.append(head_rgb.copy())
+                    left_video_frames.append(left_rgb.copy())
+                    right_video_frames.append(right_rgb.copy())
+                    physics_recorder.record_current_step()
 
                 snap = snapshot_env_state(task_env, scene_objects)
                 snap["head_rgb"] = head_rgb.copy()
@@ -343,12 +420,15 @@ def main() -> None:
                     task_env.take_action(a, action_type="qpos")
                     sim_step_time_total += time.perf_counter() - t_s0
                     executed_actions.append(a.copy())
+                    physics_recorder.record_current_step()
 
                     t_c0 = time.perf_counter()
-                    step_rgb = capture_head_rgb(task_env)
+                    step_head, step_left, step_right = capture_3cam_rgb(task_env)
                     frame_cap_time_total += time.perf_counter() - t_c0
-                    full_video_frames.append(step_rgb)
-                    monitor.record_head_frame(int(task_env.take_action_cnt), step_rgb)
+                    full_video_frames.append(step_head)
+                    left_video_frames.append(step_left)
+                    right_video_frames.append(step_right)
+                    monitor.record_head_frame(int(task_env.take_action_cnt), step_head)
 
                     if task_env.eval_success or task_env.take_action_cnt >= step_lim:
                         break
@@ -357,6 +437,7 @@ def main() -> None:
 
             success = bool(task_env.eval_success or task_env.check_success())
             total_steps = int(task_env.take_action_cnt)
+            step_physics = physics_recorder.finalize()
             final_snap = snapshot_env_state(task_env, scene_objects)
             final_snap["head_rgb"] = full_video_frames[-1].copy()
             chunk_snapshots.append(final_snap)
@@ -364,20 +445,34 @@ def main() -> None:
 
         ep_elapsed = time.perf_counter() - t_ep0
         tag = "SUCCESS" if success else "FAIL"
-        ep_dir = out_dir / f"{args.task}_ep{collected:02d}_seed{now_seed}_{tag}"
+        ep_dir = out_dir / f"{args.task}_ep{episode_idx:02d}_seed{now_seed}_{tag}"
         ep_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save full per-step video
+        # TODO(vla_train): `imageio.mimsave(..., codec="libx264")` uses default lossy H.264 (crf=23, yuv420p),
+        # NOT lossless RGB! Training VLA on lossy MP4-decoded `base_success` frames mixed with lossless raw
+        # SAPIEN `uint8` RGB from RUA rescues creates a 5,000x H.264-vs-RAW domain shortcut (see
+        # `outputs/try_20261221/step4_2_vla_train_v1/EXPERIMENT_ANALYSIS_AND_DEBUG_LOG.md` Debug #4).
+        # Next time Step 1 rollout is re-collected, also save raw uncompressed uint8 3-cam RGB (head/left/right)
+        # directly into a lossless `.pt` archive for SUCCESS episodes (like `clean_recorder.py`), or use true
+        # lossless encoding, so `replay_base_raw_rgb.py` is no longer needed.
+        # Save 1:1 per-step 3-camera videos (head, left_wrist, right_wrist)
         video_path = ep_dir / "full_video.mp4"
-        imageio.mimsave(
-            str(video_path),
-            full_video_frames,
-            fps=int(args.video_fps),
-            codec="libx264",
-            macro_block_size=1,
-        )
+        left_video_path = ep_dir / "left_wrist_video.mp4"
+        right_video_path = ep_dir / "right_wrist_video.mp4"
+        for vp, frames in (
+            (video_path, full_video_frames),
+            (left_video_path, left_video_frames),
+            (right_video_path, right_video_frames),
+        ):
+            imageio.mimsave(
+                str(vp),
+                frames,
+                fps=int(args.video_fps),
+                codec="libx264",
+                macro_block_size=1,
+            )
 
-        # Save lightweight deterministic replay archive
+        # Save deterministic replay archive + exact 1:1 per-step privileged physics
         triggers_ser = [_serialize_trigger(t) for t in all_triggers]
         first_trig_ser = _serialize_trigger(first_trigger) if first_trigger is not None else None
         actions_arr = (
@@ -385,13 +480,14 @@ def main() -> None:
             if executed_actions
             else np.zeros((0, 14), dtype=np.float32)
         )
+        assert step_physics["n_steps"] == len(full_video_frames) == len(left_video_frames) == len(right_video_frames) == total_steps + 1
 
         trace_path = ep_dir / "replay_trace.pt"
         torch.save(
             {
                 "task_name": args.task,
                 "task_config": args.task_config,
-                "episode_idx": collected,
+                "episode_idx": episode_idx,
                 "seed": int(now_seed),
                 "instruction": instruction,
                 "success": success,
@@ -406,6 +502,7 @@ def main() -> None:
                 "first_trigger": first_trig_ser,
                 "all_triggers": triggers_ser,
                 "chunk_snapshots": chunk_snapshots,
+                "step_physics": step_physics,
             },
             trace_path,
         )
@@ -416,7 +513,7 @@ def main() -> None:
             save_path=diag_path,
             task_name=args.task,
             task_config=args.task_config,
-            ep_idx=collected,
+            ep_idx=episode_idx,
             seed=now_seed,
             instruction=instruction,
             success=success,
@@ -432,7 +529,7 @@ def main() -> None:
         meta = {
             "task_name": args.task,
             "task_config": args.task_config,
-            "episode_idx": collected,
+            "episode_idx": episode_idx,
             "seed": int(now_seed),
             "instruction": instruction,
             "success": success,
@@ -455,11 +552,13 @@ def main() -> None:
                 "episode_total_sec": round(ep_elapsed, 2),
                 "vla_and_progress_sec": round(vla_time_total, 2),
                 "sim_take_action_sec": round(sim_step_time_total, 2),
-                "head_frame_capture_sec": round(frame_cap_time_total, 2),
+                "frame_capture_3cam_sec": round(frame_cap_time_total, 2),
             },
             "paths": {
                 "episode_dir": str(ep_dir),
                 "full_video": str(video_path),
+                "left_wrist_video": str(left_video_path),
+                "right_wrist_video": str(right_video_path),
                 "replay_trace": str(trace_path),
                 "diag_curve": str(diag_path),
             },
@@ -477,7 +576,11 @@ def main() -> None:
 
         collected += 1
 
-    # Aggregate summary
+    peak_vram = round(torch.cuda.max_memory_allocated(device) / 2**30, 2) if device.type == "cuda" else 0.0
+    return episode_metas, peak_vram
+
+
+def _build_summary(args: argparse.Namespace, episode_metas: list[dict], peak_vram: float) -> dict:
     n_tot = len(episode_metas)
     n_suc = sum(1 for m in episode_metas if m["success"])
     n_fail = n_tot - n_suc
@@ -485,7 +588,7 @@ def main() -> None:
     n_trig_fail = sum(1 for m in episode_metas if (not m["success"]) and m["triggered"])
     n_trig_suc = sum(1 for m in episode_metas if m["success"] and m["triggered"])
 
-    summary = {
+    return {
         "task_name": args.task,
         "task_config": args.task_config,
         "exec_steps": int(args.exec_steps),
@@ -499,13 +602,10 @@ def main() -> None:
         "alarm_on_fail": n_trig_fail,
         "fail_recall": round(n_trig_fail / max(n_fail, 1), 4) if n_fail > 0 else None,
         "alarm_on_success": n_trig_suc,
-        "peak_vram_gb": round(torch.cuda.max_memory_allocated(device) / 2**30, 2),
+        "peak_vram_gb": peak_vram,
         "episodes": episode_metas,
     }
-    summary_path = out_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    print(f"\n[Collect] Completed {n_tot} episodes ({n_suc} SUCCESS, {n_fail} FAIL). Summary: {summary_path}", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

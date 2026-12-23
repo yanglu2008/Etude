@@ -1,0 +1,947 @@
+"""Task-Agnostic Privileged Simulator Harness with Millisecond Snapshot Rollback & Atomic Primitives.
+
+Eliminates RoboTwin's 3 non-atomic execution traps (sticky `plan_success=False`, mid-primitive partial
+execution in `grasp_actor`/`place_actor`, and dual-arm partial execution) via automatic checkpoint
+rollback, while maintaining a pruned clean action stack + cached cuRobo joint trajectories for Pass 2.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import time
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import Image
+
+from etude.sim.robotwin_env import build_task_args, capture_head_rgb, create_task_env
+from .scene_introspect import (
+    DiscoveredObject,
+    _aabb_min_distance,
+    _compute_world_obb,
+    _extract_contacts_by_identity,
+    capture_initial_object_refs,
+    compute_geometry,
+    discover_scene_objects,
+    get_object_details,
+    get_scene_state_summary,
+)
+
+
+def _encode_jpeg_b64(rgb: np.ndarray, quality: int = 90) -> str:
+    buf = io.BytesIO()
+    Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(buf, format="JPEG", quality=quality)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _get_physx_system(scene: Any) -> Any:
+    if hasattr(scene, "physx_system"):
+        return scene.physx_system
+    if hasattr(scene, "get_system"):
+        return scene.get_system("physx")
+    return None
+
+
+@dataclass
+class SimSnapshot:
+    physx_bytes: Optional[bytes]
+    explicit_state: Dict[str, Any]
+    python_sidecar: Dict[str, Any]
+    capture_ms: float
+
+
+@dataclass
+class CleanActionEntry:
+    step_idx: int
+    tool_name: str
+    args: Dict[str, Any]
+    cached_left_paths: List[Any]
+    cached_right_paths: List[Any]
+    snapshot_after: SimSnapshot
+    elapsed_sec: float = 0.0
+
+
+def _capture_explicit_physx_state(task_env: Any) -> Dict[str, Any]:
+    """Explicit per-actor & per-articulation PhysX state backup (fallback if pack/unpack ever drifts)."""
+    import sapien.physx as px
+
+    rigid_states: List[Tuple[Any, Any, np.ndarray, np.ndarray, bool]] = []
+    for ent in task_env.scene.get_all_actors():
+        for comp in ent.get_components():
+            if isinstance(comp, px.PhysxRigidDynamicComponent):
+                rigid_states.append(
+                    (
+                        comp,
+                        ent.get_pose(),
+                        np.array(comp.get_linear_velocity(), dtype=np.float64),
+                        np.array(comp.get_angular_velocity(), dtype=np.float64),
+                        bool(comp.is_sleeping() if callable(comp.is_sleeping) else comp.is_sleeping),
+                    )
+                )
+
+    art_states: List[Tuple[Any, Any, np.ndarray, np.ndarray, np.ndarray, List[Tuple[Any, Any, Any]]]] = []
+    for art in task_env.scene.get_all_articulations():
+        joint_drives = []
+        for j in art.get_active_joints():
+            dt = j.get_drive_target()
+            dvt = j.get_drive_velocity_target()
+            joint_drives.append(
+                (
+                    j,
+                    float(dt[0]) if hasattr(dt, "__len__") else float(dt),
+                    float(dvt[0]) if hasattr(dvt, "__len__") else float(dvt),
+                )
+            )
+        art_states.append(
+            (
+                art,
+                art.get_root_pose(),
+                np.array(art.get_qpos(), dtype=np.float64),
+                np.array(art.get_qvel(), dtype=np.float64),
+                np.array(art.get_qf(), dtype=np.float64),
+                joint_drives,
+            )
+        )
+    return {"rigid_states": rigid_states, "art_states": art_states}
+
+
+def _restore_explicit_physx_state(explicit_state: Dict[str, Any]) -> None:
+    for comp, pose, lin_vel, ang_vel, was_sleeping in explicit_state["rigid_states"]:
+        comp.set_pose(pose)
+        comp.set_linear_velocity(lin_vel)
+        comp.set_angular_velocity(ang_vel)
+        if was_sleeping:
+            comp.put_to_sleep()
+        else:
+            comp.wake_up()
+    for art, root_pose, qpos, qvel, qf, joint_drives in explicit_state["art_states"]:
+        art.set_root_pose(root_pose)
+        art.set_qpos(qpos)
+        art.set_qvel(qvel)
+        art.set_qf(qf)
+        for j, dt, dvt in joint_drives:
+            j.set_drive_target(dt)
+            j.set_drive_velocity_target(dvt)
+
+
+def capture_snapshot(task_env: Any, include_explicit_fallback: bool = True) -> SimSnapshot:
+    """Capture SAPIEN 3 PhysxCpuSystem.pack() + RoboTwin Python sidecar state in milliseconds."""
+    t0 = time.perf_counter()
+    physx_sys = _get_physx_system(task_env.scene)
+    physx_bytes = physx_sys.pack() if (physx_sys is not None and hasattr(physx_sys, "pack")) else None
+
+    # Always capture robot joint drive targets (explicitly restored after unpack for guaranteed PD sync)
+    robot_drives: List[Tuple[Any, float, float]] = []
+    seen_art: set[int] = set()
+    for art_attr in ("left_entity", "right_entity"):
+        art = getattr(task_env.robot, art_attr, None)
+        if art is not None and id(art) not in seen_art:
+            seen_art.add(id(art))
+            for j in art.get_active_joints():
+                dt = j.get_drive_target()
+                dvt = j.get_drive_velocity_target()
+                robot_drives.append(
+                    (
+                        j,
+                        float(dt[0]) if hasattr(dt, "__len__") else float(dt),
+                        float(dvt[0]) if hasattr(dvt, "__len__") else float(dvt),
+                    )
+                )
+
+    sidecar = {
+        "left_gripper_val": float(task_env.robot.left_gripper_val),
+        "right_gripper_val": float(task_env.robot.right_gripper_val),
+        "plan_success": bool(task_env.plan_success),
+        "FRAME_IDX": int(getattr(task_env, "FRAME_IDX", 0)),
+        "take_action_cnt": int(getattr(task_env, "take_action_cnt", 0)),
+        "eval_success": bool(getattr(task_env, "eval_success", False)),
+        "left_cnt": int(getattr(task_env, "left_cnt", 0)),
+        "right_cnt": int(getattr(task_env, "right_cnt", 0)),
+        "robot_drives": robot_drives,
+    }
+    explicit = _capture_explicit_physx_state(task_env) if include_explicit_fallback else {}
+    ms = (time.perf_counter() - t0) * 1000.0
+    return SimSnapshot(
+        physx_bytes=physx_bytes,
+        explicit_state=explicit,
+        python_sidecar=sidecar,
+        capture_ms=ms,
+    )
+
+
+def restore_snapshot(task_env: Any, snap: SimSnapshot, force_explicit: bool = False) -> float:
+    """Restore SAPIEN 3 PhysX + RoboTwin Python sidecar state cleanly in milliseconds."""
+    t0 = time.perf_counter()
+    physx_sys = _get_physx_system(task_env.scene)
+    if (not force_explicit) and (snap.physx_bytes is not None) and (physx_sys is not None) and hasattr(physx_sys, "unpack"):
+        physx_sys.unpack(snap.physx_bytes)
+    elif snap.explicit_state:
+        _restore_explicit_physx_state(snap.explicit_state)
+    else:
+        raise RuntimeError("No valid snapshot payload available to restore.")
+
+    sc = snap.python_sidecar
+    for j, dt, dvt in sc["robot_drives"]:
+        j.set_drive_target(dt)
+        j.set_drive_velocity_target(dvt)
+
+    task_env.robot.left_gripper_val = sc["left_gripper_val"]
+    task_env.robot.right_gripper_val = sc["right_gripper_val"]
+    task_env.plan_success = sc["plan_success"]
+    task_env.FRAME_IDX = sc["FRAME_IDX"]
+    task_env.take_action_cnt = sc["take_action_cnt"]
+    task_env.eval_success = sc["eval_success"]
+    task_env.left_cnt = sc["left_cnt"]
+    task_env.right_cnt = sc["right_cnt"]
+    task_env._update_render()
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def build_primitive_action(
+    task_env: Any,
+    objects: Dict[str, DiscoveredObject],
+    tool_name: str,
+    args: Dict[str, Any],
+) -> Tuple[Any, Optional[str]]:
+    """Translate a generic tool call into RoboTwin's native `(ArmTag, list[Action])` tuple."""
+    from envs.utils import ArmTag
+
+    arm_str = str(args.get("arm", "")).lower()
+    if arm_str not in ("left", "right"):
+        return None, f"Invalid arm '{arm_str}'. Must be 'left' or 'right'."
+    arm = ArmTag(arm_str)
+
+    if tool_name == "grasp_object":
+        oid = str(args["object_id"])
+        if oid not in objects:
+            return None, f"Unknown object_id '{oid}'. Valid: {sorted(objects.keys())}"
+        pre_grasp_dis = float(args.get("pre_grasp_dis", 0.06))
+        grasp_dis = float(args.get("grasp_dis", 0.0))
+        gripper_pos = float(args.get("gripper_pos", 0.0))
+        cp_id = args.get("contact_point_id", None)
+        if cp_id is not None:
+            cp_id = [int(x) for x in cp_id] if isinstance(cp_id, list) else int(cp_id)
+        act_tuple = task_env.grasp_actor(
+            objects[oid].wrapper,
+            arm_tag=arm,
+            pre_grasp_dis=pre_grasp_dis,
+            grasp_dis=grasp_dis,
+            gripper_pos=gripper_pos,
+            contact_point_id=cp_id,
+        )
+        return act_tuple, None
+
+    if tool_name == "place_object":
+        oid = str(args["object_id"])
+        if oid not in objects:
+            return None, f"Unknown object_id '{oid}'. Valid: {sorted(objects.keys())}"
+        target_pose = [float(v) for v in args["target_pose"]]
+        if len(target_pose) == 3:
+            target_pose = target_pose + [1.0, 0.0, 0.0, 0.0]
+        if len(target_pose) != 7:
+            return None, f"target_pose must have length 3 or 7, got {len(target_pose)}"
+        fp_id = args.get("functional_point_id", None)
+        if fp_id is not None:
+            fp_id = int(fp_id)
+        constrain = str(args.get("constrain", "auto"))
+        pre_dis = float(args.get("pre_dis", 0.06))
+        dis = float(args.get("dis", 0.0))
+        pre_dis_axis = args.get("pre_dis_axis", "fp" if fp_id is not None else "grasp")
+        is_open = bool(args.get("is_open", True))
+        act_tuple = task_env.place_actor(
+            objects[oid].wrapper,
+            arm_tag=arm,
+            target_pose=target_pose,
+            functional_point_id=fp_id,
+            constrain=constrain,
+            pre_dis=pre_dis,
+            dis=dis,
+            pre_dis_axis=pre_dis_axis,
+            is_open=is_open,
+        )
+        return act_tuple, None
+
+    if tool_name == "move_by_displacement":
+        dx = float(args.get("dx", 0.0))
+        dy = float(args.get("dy", 0.0))
+        dz = float(args.get("dz", 0.0))
+        quat = args.get("quat", None)
+        if quat is not None:
+            quat = [float(v) for v in quat]
+            if len(quat) != 4:
+                return None, f"quat must have 4 elements [qw,qx,qy,qz], got {len(quat)}"
+        move_axis = str(args.get("move_axis", "world"))
+        act_tuple = task_env.move_by_displacement(
+            arm_tag=arm,
+            x=dx,
+            y=dy,
+            z=dz,
+            quat=quat,
+            move_axis=move_axis,
+        )
+        return act_tuple, None
+
+    if tool_name == "move_to_pose":
+        target_pose = [float(v) for v in args["target_pose"]]
+        if len(target_pose) != 7:
+            return None, f"target_pose must have 7 elements [x,y,z,qw,qx,qy,qz], got {len(target_pose)}"
+        act_tuple = task_env.move_to_pose(arm_tag=arm, target_pose=target_pose)
+        return act_tuple, None
+
+    if tool_name == "set_gripper":
+        target_pos = float(args.get("target_pos", 1.0))
+        target_pos = float(np.clip(target_pos, 0.0, 1.0))
+        if target_pos >= 0.5:
+            act_tuple = task_env.open_gripper(arm_tag=arm, pos=target_pos)
+        else:
+            act_tuple = task_env.close_gripper(arm_tag=arm, pos=target_pos)
+        return act_tuple, None
+
+    if tool_name == "back_to_origin":
+        act_tuple = task_env.back_to_origin(arm_tag=arm)
+        return act_tuple, None
+
+    return None, f"Unsupported primitive tool '{tool_name}'."
+
+
+_CUROBO_CACHE_PATCHED = False
+
+
+def _ensure_curobo_obb_cache(obb_slots: int = 16) -> None:
+    """Ensure CuroboPlanner allocates dynamic OBB obstacle slots without editing third-party RoboTwin code."""
+    global _CUROBO_CACHE_PATCHED
+    if _CUROBO_CACHE_PATCHED:
+        return
+    try:
+        from curobo.wrap.reacher.motion_gen import MotionGenConfig
+
+        orig_load = MotionGenConfig.load_from_robot_config
+
+        def _wrapped_load(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("collision_cache") is None:
+                kwargs["collision_cache"] = {"obb": int(obb_slots)}
+            return orig_load(*args, **kwargs)
+
+        MotionGenConfig.load_from_robot_config = staticmethod(_wrapped_load)
+        _CUROBO_CACHE_PATCHED = True
+    except Exception:
+        pass
+
+
+class PrivilegedSimHarness:
+    """Task-agnostic stateful simulator controller with atomic rollback & pruned action stack."""
+
+    def __init__(self, sim_root: Path, task_config: str = "demo_clean") -> None:
+        _ensure_curobo_obb_cache(obb_slots=16)
+        self.sim_root = Path(sim_root).resolve()
+        self.task_config = str(task_config)
+        self.task_env: Any = None
+        self.current_task_name: Optional[str] = None
+        self.current_seed: Optional[int] = None
+        self.t_start: int = 0
+        self.last_executed_actions: List[List[float]] = []
+        self.objects: Dict[str, DiscoveredObject] = {}
+        self.init_refs: Dict[str, Dict[str, Any]] = {}
+        self.checkpoints: List[SimSnapshot] = []
+        self.clean_stack: List[CleanActionEntry] = []
+        self.use_explicit_fallback: bool = False
+        self.snapshot_smoke_metrics: Optional[Dict[str, Any]] = None
+
+    def _ensure_env(self, task_name: str, seed: int) -> float:
+        t0 = time.perf_counter()
+        task_args = build_task_args(
+            sim_root=self.sim_root,
+            task_name=task_name,
+            task_config=self.task_config,
+            enable_depth=False,
+            enable_pointcloud=False,
+            render_freq=0,
+        )
+        if self.task_env is None or self.current_task_name != task_name:
+            if self.task_env is not None:
+                try:
+                    self.task_env.close_env(clear_cache=True)
+                except Exception:
+                    pass
+            self.task_env = create_task_env(self.sim_root, task_name)
+            self.current_task_name = task_name
+        else:
+            # Reuse existing task_env instance so CuroboPlanner stays hot on GPU 0!
+            try:
+                self.task_env.close_env(clear_cache=False)
+            except Exception:
+                pass
+
+        self.task_env.setup_demo(now_ep_num=0, seed=int(seed), is_test=True, **task_args)
+        self.current_seed = int(seed)
+        return time.perf_counter() - t0
+
+    def reset_to_episode(
+        self,
+        task_name: str,
+        seed: int,
+        executed_actions: Sequence[Sequence[float]],
+        t_start: int,
+    ) -> Dict[str, Any]:
+        """Reset env to `seed`, silently replay `executed_actions[:t_start]`, and snapshot `S_0`."""
+        t0 = time.perf_counter()
+        setup_sec = self._ensure_env(task_name=task_name, seed=seed)
+
+        # Discover task objects at step=0 and save initial vertical reference axes
+        self.objects = discover_scene_objects(self.task_env)
+        self.init_refs = capture_initial_object_refs(self.objects)
+
+        t_rep0 = time.perf_counter()
+        n_replay = min(max(0, int(t_start)), len(executed_actions))
+        for idx in range(n_replay):
+            act = np.asarray(executed_actions[idx], dtype=np.float64)
+            self.task_env.take_action(act, action_type="qpos")
+            if self.task_env.eval_success:
+                break
+        replay_sec = time.perf_counter() - t_rep0
+        self.t_start = int(n_replay)
+        self.last_executed_actions = [list(map(float, a)) for a in executed_actions[:n_replay]]
+
+        # Prepare clean planning state for Pass 1 exploration
+        self.task_env.need_plan = True
+        self.task_env.save_data = False
+        self.task_env.plan_success = True
+        self.task_env.eval_success = False
+        self.task_env.left_joint_path = []
+        self.task_env.right_joint_path = []
+        self.task_env.left_cnt = 0
+        self.task_env.right_cnt = 0
+
+        s0 = capture_snapshot(self.task_env, include_explicit_fallback=True)
+        self.checkpoints = [s0]
+        self.clean_stack = []
+
+        state = self.get_scene_state(include_image=True)
+        return {
+            "ok": True,
+            "task_name": task_name,
+            "seed": int(seed),
+            "t_start": self.t_start,
+            "setup_sec": round(setup_sec, 3),
+            "replay_sec": round(replay_sec, 3),
+            "total_reset_sec": round(time.perf_counter() - t0, 3),
+            "s0_capture_ms": round(s0.capture_ms, 3),
+            "stack_depth": 0,
+            **state,
+        }
+
+    def run_snapshot_smoke_test(self) -> Dict[str, Any]:
+        """Measure PhysxCpuSystem.pack/unpack latency & restoration accuracy; auto-enable fallback if needed."""
+        if self.task_env is None:
+            return {"error": "No active episode loaded."}
+        s_before = capture_snapshot(self.task_env, include_explicit_fallback=True)
+        q_before = np.asarray(
+            self.task_env.robot.get_left_arm_real_jointState() + self.task_env.robot.get_right_arm_real_jointState(),
+            dtype=np.float64,
+        )
+        d_before = np.asarray(
+            self.task_env.robot.get_left_arm_jointState() + self.task_env.robot.get_right_arm_jointState(),
+            dtype=np.float64,
+        )
+        poses_before = {
+            oid: np.concatenate([obj.wrapper.get_pose().p, obj.wrapper.get_pose().q])
+            for oid, obj in self.objects.items()
+        }
+
+        # Perturb simulator with a small safe displacement + gripper step
+        self.task_env.plan_success = True
+        self.task_env.need_plan = True
+        self.task_env.save_data = False
+        moved = self.task_env.move(self.task_env.move_by_displacement(arm_tag=self._arm_tag("right"), z=0.04))
+        if not moved:
+            self.task_env.plan_success = True
+            moved = self.task_env.move(self.task_env.open_gripper(arm_tag=self._arm_tag("right"), pos=0.5))
+
+        q_perturbed = np.asarray(
+            self.task_env.robot.get_left_arm_real_jointState() + self.task_env.robot.get_right_arm_real_jointState(),
+            dtype=np.float64,
+        )
+        perturb_delta = float(np.max(np.abs(q_perturbed - q_before)))
+
+        # Test native PhysxCpuSystem.pack/unpack restore
+        unpack_ms = restore_snapshot(self.task_env, s_before, force_explicit=False)
+        q_after = np.asarray(
+            self.task_env.robot.get_left_arm_real_jointState() + self.task_env.robot.get_right_arm_real_jointState(),
+            dtype=np.float64,
+        )
+        d_after = np.asarray(
+            self.task_env.robot.get_left_arm_jointState() + self.task_env.robot.get_right_arm_jointState(),
+            dtype=np.float64,
+        )
+        max_q_err = float(np.max(np.abs(q_after - q_before)))
+        max_drive_err = float(np.max(np.abs(d_after - d_before)))
+        max_obj_err = max(
+            (
+                float(
+                    np.max(
+                        np.abs(
+                            np.concatenate([obj.wrapper.get_pose().p, obj.wrapper.get_pose().q]) - poses_before[oid]
+                        )
+                    )
+                )
+                for oid, obj in self.objects.items()
+            ),
+            default=0.0,
+        )
+
+        # Step 10 physics steps from restored state vs check stability
+        mode_used = "physx_pack_unpack"
+        if max(max_q_err, max_drive_err, max_obj_err) > 1e-5:
+            self.use_explicit_fallback = True
+            mode_used = "explicit_fallback"
+            unpack_ms = restore_snapshot(self.task_env, s_before, force_explicit=True)
+            q_after = np.asarray(
+                self.task_env.robot.get_left_arm_real_jointState() + self.task_env.robot.get_right_arm_real_jointState(),
+                dtype=np.float64,
+            )
+            max_q_err = float(np.max(np.abs(q_after - q_before)))
+
+        # Clean up any temporary joint paths appended during smoke perturbation
+        self.task_env.left_joint_path = []
+        self.task_env.right_joint_path = []
+        self.task_env.left_cnt = 0
+        self.task_env.right_cnt = 0
+        self.task_env.plan_success = True
+
+        self.snapshot_smoke_metrics = {
+            "mode_used": mode_used,
+            "physx_bytes_len": len(s_before.physx_bytes) if s_before.physx_bytes is not None else 0,
+            "pack_ms": round(s_before.capture_ms, 3),
+            "unpack_ms": round(unpack_ms, 3),
+            "perturb_delta_q": round(perturb_delta, 5),
+            "max_qpos_err": max_q_err,
+            "max_drive_target_err": max_drive_err,
+            "max_object_pose_err": max_obj_err,
+            "passed": max(max_q_err, max_drive_err, max_obj_err) <= 1e-5,
+        }
+        return self.snapshot_smoke_metrics
+
+    @staticmethod
+    def _arm_tag(arm_str: str) -> Any:
+        from envs.utils import ArmTag
+
+        return ArmTag(arm_str)
+
+    def get_scene_state(self, include_image: bool = True) -> Dict[str, Any]:
+        if self.task_env is None:
+            return {"error": "No active episode loaded."}
+        summary = get_scene_state_summary(self.task_env, self.objects, self.init_refs)
+        out: Dict[str, Any] = {
+            "stack_depth": len(self.clean_stack),
+            "scene_state": summary,
+        }
+        if include_image:
+            rgb = capture_head_rgb(self.task_env)
+            out["head_rgb_b64"] = _encode_jpeg_b64(rgb)
+        return out
+
+    def get_object_details(self, object_id: str) -> Dict[str, Any]:
+        if self.task_env is None:
+            return {"error": "No active episode loaded."}
+        return get_object_details(self.task_env, self.objects, object_id)
+
+    def fresh_reset_to_t_start(self) -> float:
+        """Create a brand-new PhysX scene via `setup_demo(seed) + silent_replay(t_start)` (zero rollback cache)."""
+        if self.current_task_name is None or self.current_seed is None:
+            raise RuntimeError("No active episode loaded for fresh reset.")
+        t0 = time.perf_counter()
+        self._ensure_env(task_name=self.current_task_name, seed=self.current_seed)
+        self.objects = discover_scene_objects(self.task_env)
+        self.init_refs = capture_initial_object_refs(self.objects)
+        for idx in range(min(self.t_start, len(self.last_executed_actions))):
+            act = np.asarray(self.last_executed_actions[idx], dtype=np.float64)
+            self.task_env.take_action(act, action_type="qpos")
+            if self.task_env.eval_success:
+                break
+        self.task_env.plan_success = True
+        self.task_env.eval_success = False
+        return time.perf_counter() - t0
+
+    def compute_geometry(self, op: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Run read-only geometry/IK queries with the EXACT same static-obstacle world used by `exec_primitive`."""
+        synced_arm: Optional[str] = None
+        if self.task_env is not None and op in (
+            "propose_obb_grasps",
+            "align_ee_for_object_target",
+            "preview_grasp_candidates",
+        ):
+            arm_str = str((params or {}).get("arm", "")).lower()
+            if arm_str in ("left", "right"):
+                tool_proxy = "place_object" if op == "align_ee_for_object_target" else "grasp_object"
+                exempt = self._compute_exempt_oids_for_tool(tool_proxy, params or {})
+                self._sync_curobo_obstacles(arm_str, exempt, table_only=False)
+                synced_arm = arm_str
+        try:
+            res = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects)
+            # Symmetric coarse-AABB fallback for read-only IK checks when a close-contact fixture blocks everything
+            if (
+                synced_arm is not None
+                and isinstance(res, dict)
+                and (
+                    (op == "propose_obb_grasps" and int(res.get("num_feasible", 0)) == 0)
+                    or (op == "align_ee_for_object_target" and not bool(res.get("reachable", False)))
+                )
+            ):
+                self._sync_curobo_obstacles(synced_arm, set(), table_only=True)
+                res_fb = compute_geometry(op=op, params=params, task_env=self.task_env, objects=self.objects)
+                if isinstance(res_fb, dict):
+                    res_fb["obstacle_fallback_checked"] = True
+                    res = res_fb
+            return res
+        finally:
+            if synced_arm is not None:
+                self._sync_curobo_obstacles(synced_arm, set(), table_only=True)
+
+    @staticmethod
+    def _world_to_curobo_pose(planner: Any, arm_str: str, pos_world: np.ndarray) -> List[float]:
+        """Transform a world-frame cuboid center (identity orientation) into CuroboPlanner's base_link frame."""
+        import transforms3d as t3d
+
+        world_base = np.concatenate(
+            [np.asarray(planner.robot_origion_pose.p, dtype=np.float64), np.asarray(planner.robot_origion_pose.q, dtype=np.float64)]
+        )
+        world_obj = np.concatenate([np.asarray(pos_world, dtype=np.float64), np.array([1.0, 0.0, 0.0, 0.0])])
+        p_b, q_b = planner._trans_from_world_to_base(world_base, world_obj)
+        if "aloha-agilex" not in str(getattr(planner, "yml_path", "")):
+            p_c = p_b + np.asarray(planner.frame_bias, dtype=np.float64)
+            q_c = q_b
+        else:
+            T_target = t3d.affines.compose(p_b, t3d.quaternions.quat2mat(q_b), [1, 1, 1])
+            T_bias = t3d.affines.compose(planner.frame_bias, np.eye(3), [1, 1, 1])
+            rot_ang = -0.02 if arm_str == "left" else -0.01
+            T_rot = t3d.affines.compose([0, 0, 0], t3d.axangles.axangle2mat([0, 0, 1], rot_ang), [1, 1, 1])
+            T_new = T_rot @ T_bias @ T_target
+            p_c = T_new[:3, 3]
+            q_c = t3d.quaternions.mat2quat(T_new[:3, :3])
+        return [float(v) for v in p_c] + [float(v) for v in q_c]
+
+    def _sync_curobo_obstacles(
+        self,
+        arm_str: str,
+        exempt_oids: set[str],
+        table_only: bool = False,
+    ) -> List[str]:
+        """Inject stationary non-exempt scene objects as generic cuRobo cuboids (100% task-agnostic)."""
+        if self.task_env is None:
+            return []
+        planner = (
+            getattr(self.task_env.robot, "left_planner", None)
+            if arm_str == "left"
+            else getattr(self.task_env.robot, "right_planner", None)
+        )
+        if planner is None or not hasattr(planner, "motion_gen"):
+            return []
+        try:
+            from curobo.geom.types import WorldConfig
+        except Exception:
+            return []
+
+        cuboids: Dict[str, Any] = {
+            "table": {
+                "dims": [0.7, 2.0, 0.04],
+                "pose": [
+                    float(planner.robot_origion_pose.p[1]),
+                    0.0,
+                    float(0.74 - planner.robot_origion_pose.p[2]),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            }
+        }
+        injected: List[str] = []
+        if not table_only:
+            # Determine moving arm's current EE/TCP position to avoid start-state collision lockups
+            ee_pose = (
+                self.task_env.robot.get_left_ee_pose()
+                if arm_str == "left"
+                else self.task_env.robot.get_right_ee_pose()
+            )
+            tcp_pose = (
+                self.task_env.robot.get_left_tcp_pose()
+                if arm_str == "left"
+                else self.task_env.robot.get_right_tcp_pose()
+            )
+            ee_p = np.asarray(ee_pose[:3], dtype=np.float64)
+            tcp_p = np.asarray(tcp_pose[:3], dtype=np.float64)
+
+            for oid, obj in self.objects.items():
+                if oid in exempt_oids:
+                    continue
+                obb = _compute_world_obb(obj)
+                if obb is None:
+                    continue
+                bmin, bmax = obb["aabb_min"], obb["aabb_max"]
+                dims = np.maximum(bmax - bmin - 0.008, 0.015)  # slight 4mm inset prevents surface grazing false hits
+                # Exempt if current arm EE/TCP is already within 7cm of this obstacle (start-state safety)
+                d_ee = _aabb_min_distance(ee_p, ee_p, bmin, bmax)
+                d_tcp = _aabb_min_distance(tcp_p, tcp_p, bmin, bmax)
+                if min(d_ee, d_tcp) < 0.07:
+                    continue
+                center_w = 0.5 * (bmin + bmax)
+                pose_c = self._world_to_curobo_pose(planner, arm_str, center_w)
+                cuboids[f"obs_{oid}"] = {
+                    "dims": [float(v) for v in dims],
+                    "pose": pose_c,
+                }
+                injected.append(oid)
+
+        world_cfg = WorldConfig.from_dict({"cuboid": cuboids})
+        try:
+            planner.motion_gen.update_world(world_cfg)
+            if hasattr(planner, "motion_gen_batch") and planner.motion_gen_batch is not None:
+                planner.motion_gen_batch.update_world(world_cfg)
+        except Exception as exc:
+            print(f"[SimHarness] WARNING: cuRobo update_world failed ({type(exc).__name__}: {exc}); falling back.", flush=True)
+            return []
+        return injected
+
+    @staticmethod
+    def _is_static_fixture(obj: DiscoveredObject) -> bool:
+        """Determine whether an actor is a truly static/kinematic fixture using SAPIEN/PhysX dynamics."""
+        import sapien.physx as px
+
+        if obj.actor_type == "ArticulationActor":
+            return False
+        ent = getattr(obj.wrapper, "actor", obj.wrapper)
+        if not hasattr(ent, "get_components"):
+            return False
+        has_static = False
+        for comp in ent.get_components():
+            if isinstance(comp, px.PhysxRigidDynamicComponent):
+                is_kin = bool(comp.kinematic() if callable(comp.kinematic) else comp.kinematic)
+                mass = float(comp.mass() if callable(comp.mass) else comp.mass)
+                if (not is_kin) and mass > 0.0:
+                    return False  # Dynamic movable rigid body (e.g. procedural box, sphere, or graspable mesh)
+                has_static = True
+            elif isinstance(comp, px.PhysxRigidStaticComponent):
+                has_static = True
+        return has_static
+
+    def _compute_exempt_oids_for_tool(self, tool_name: str, args: Dict[str, Any]) -> set[str]:
+        """Task-agnostically exempt all dynamic movable rigid bodies, held objects, and close-contact goal fixtures."""
+        exempt: set[str] = set()
+        if args.get("object_id"):
+            exempt.add(str(args["object_id"]))
+
+        # Exempt every dynamic movable body based on actual SAPIEN/PhysX dynamics (never relies on contact_points count)
+        for oid, obj in self.objects.items():
+            if not self._is_static_fixture(obj):
+                exempt.add(oid)
+
+        # Always exempt any object currently held/contacting either gripper
+        per_obj_contacts, _ = _extract_contacts_by_identity(self.task_env, self.objects)
+        for oid, cinfo in per_obj_contacts.items():
+            if cinfo.get("left_gripper") or cinfo.get("right_gripper"):
+                exempt.add(oid)
+
+        # For `place_object` and `move_to_pose`, exempt any static fixture whose coarse AABB is within
+        # 12 cm of the goal target (or TCP goal), preventing coarse-AABB false rejections on hollow fixtures
+        if tool_name in ("place_object", "move_to_pose") and args.get("target_pose"):
+            tp = np.asarray(args["target_pose"][:3], dtype=np.float64)
+            pts_check = [tp]
+            if tool_name == "move_to_pose" and len(args["target_pose"]) >= 7:
+                import transforms3d as t3d
+
+                R = t3d.quaternions.quat2mat([float(v) for v in args["target_pose"][3:7]])
+                pts_check.append(tp + R @ np.array([0.12, 0.0, 0.0]))
+            for oid, obj in self.objects.items():
+                obb = _compute_world_obb(obj)
+                if obb is None:
+                    continue
+                if any(_aabb_min_distance(pt, pt, obb["aabb_min"], obb["aabb_max"]) < 0.12 for pt in pts_check):
+                    exempt.add(oid)
+
+        # For `grasp_object`, exempt any static fixture whose coarse AABB overlaps/touches the target object
+        if tool_name == "grasp_object" and args.get("object_id") in self.objects:
+            t_obb = _compute_world_obb(self.objects[str(args["object_id"])])
+            if t_obb is not None:
+                for oid, obj in self.objects.items():
+                    if oid == str(args["object_id"]):
+                        continue
+                    o_obb = _compute_world_obb(obj)
+                    if o_obb is not None and _aabb_min_distance(
+                        t_obb["aabb_min"], t_obb["aabb_max"], o_obb["aabb_min"], o_obb["aabb_max"]
+                    ) < 0.06:
+                        exempt.add(oid)
+        return exempt
+
+    def exec_primitive(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically execute a native RoboTwin primitive with static obstacle awareness; auto-rollback on ANY failure."""
+        if self.task_env is None:
+            return {"ok": False, "error": "No active episode loaded."}
+
+        t0 = time.perf_counter()
+        s_prev = capture_snapshot(self.task_env, include_explicit_fallback=True)
+        left_len_before = len(self.task_env.left_joint_path)
+        right_len_before = len(self.task_env.right_joint_path)
+
+        arm_str = str(args.get("arm", "")).lower()
+        exempt_oids = self._compute_exempt_oids_for_tool(tool_name, args)
+        injected_obstacles: List[str] = []
+        used_obstacle_fallback = False
+        if arm_str in ("left", "right") and tool_name != "set_gripper":
+            injected_obstacles = self._sync_curobo_obstacles(arm_str, exempt_oids, table_only=False)
+
+        self.task_env.plan_success = True
+        self.task_env.need_plan = True
+        self.task_env.save_data = False
+
+        err_msg: Optional[str] = None
+        ok = False
+        try:
+            def _attempt_once() -> Tuple[bool, Optional[str]]:
+                act_tuple, build_err = build_primitive_action(self.task_env, self.objects, tool_name, args)
+                if build_err is not None:
+                    return False, build_err
+                if act_tuple is None or act_tuple[0] is None or len(act_tuple[1]) == 0:
+                    return False, f"{tool_name} returned no feasible actions (e.g. no reachable contact/target pose)."
+                for sub_act in act_tuple[1]:
+                    if sub_act.action == "move" and sub_act.target_pose is None:
+                        return False, f"{tool_name} produced None target_pose (IK/contact pose unreachable)."
+                sub_targets = [
+                    [round(float(v), 4) for v in sub_act.target_pose[:3]]
+                    for sub_act in act_tuple[1]
+                    if sub_act.action == "move" and sub_act.target_pose is not None
+                ]
+                res = self.task_env.move(act_tuple)
+                if res and self.task_env.plan_success:
+                    return True, None
+                tbl_z = round(0.74 + float(getattr(self.task_env, "table_z_bias", 0.0)), 4)
+                return (
+                    False,
+                    f"{tool_name} motion planning failed (plan_success={self.task_env.plan_success}, "
+                    f"computed_ee_targets_xyz={sub_targets}, table_surface_z={tbl_z}, "
+                    f"active_obstacles={injected_obstacles}).",
+                )
+
+            ok, err_msg = _attempt_once()
+
+            # Symmetric coarse-AABB fallback: if any motion primitive failed while extra static fixture
+            # cuboids were injected, cleanly rollback to S_prev and retry with table-only world config
+            if (
+                (not ok)
+                and injected_obstacles
+                and tool_name in ("grasp_object", "place_object", "move_to_pose", "move_by_displacement")
+                and arm_str in ("left", "right")
+            ):
+                restore_snapshot(self.task_env, s_prev, force_explicit=self.use_explicit_fallback)
+                self.task_env.left_joint_path = self.task_env.left_joint_path[:left_len_before]
+                self.task_env.right_joint_path = self.task_env.right_joint_path[:right_len_before]
+                self.task_env.plan_success = True
+                self._sync_curobo_obstacles(arm_str, set(), table_only=True)
+                used_obstacle_fallback = True
+                ok, err_msg = _attempt_once()
+        except Exception as exc:
+            err_msg = f"{tool_name} raised exception: {type(exc).__name__}: {exc}"
+        finally:
+            # Always restore table-only world cleanly if obstacles were injected so read-only queries aren't polluted
+            if injected_obstacles and arm_str in ("left", "right"):
+                self._sync_curobo_obstacles(arm_str, set(), table_only=True)
+
+        elapsed = time.perf_counter() - t0
+
+        if not ok:
+            # Strict atomic rollback: restore scene to S_prev and wipe partial joint paths
+            rb_ms = restore_snapshot(self.task_env, s_prev, force_explicit=self.use_explicit_fallback)
+            self.task_env.left_joint_path = self.task_env.left_joint_path[:left_len_before]
+            self.task_env.right_joint_path = self.task_env.right_joint_path[:right_len_before]
+            self.task_env.plan_success = True
+            state = self.get_scene_state(include_image=True)
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "rollback_ms": round(rb_ms, 3),
+                "elapsed_sec": round(elapsed, 3),
+                "injected_obstacles": injected_obstacles,
+                "obstacle_fallback": used_obstacle_fallback,
+                "error": err_msg or "Unknown planning failure.",
+                **state,
+            }
+
+        # Success: cache exact planned joint paths and push onto pruned clean stack
+        cached_left = deepcopy(self.task_env.left_joint_path[left_len_before:])
+        cached_right = deepcopy(self.task_env.right_joint_path[right_len_before:])
+        s_after = capture_snapshot(self.task_env, include_explicit_fallback=True)
+        step_idx = len(self.clean_stack) + 1
+        self.clean_stack.append(
+            CleanActionEntry(
+                step_idx=step_idx,
+                tool_name=tool_name,
+                args=deepcopy(args),
+                cached_left_paths=cached_left,
+                cached_right_paths=cached_right,
+                snapshot_after=s_after,
+                elapsed_sec=elapsed,
+            )
+        )
+        self.checkpoints.append(s_after)
+
+        state = self.get_scene_state(include_image=True)
+        return {
+            "ok": True,
+            "rolled_back": False,
+            "step_idx": step_idx,
+            "elapsed_sec": round(elapsed, 3),
+            "injected_obstacles": injected_obstacles,
+            "obstacle_fallback": used_obstacle_fallback,
+            "check_success": bool(state["scene_state"]["check_success"]),
+            **state,
+        }
+
+    def rollback(self, to_step: int) -> Dict[str, Any]:
+        """Millisecond rollback to checkpoint `to_step` (0 = root S_0) and prune clean action stack."""
+        if self.task_env is None or not self.checkpoints:
+            return {"ok": False, "error": "No active episode checkpoints."}
+
+        prev_depth = len(self.clean_stack)
+        target = int(to_step)
+        if target < 0 or target >= len(self.checkpoints):
+            return {
+                "ok": False,
+                "error": f"Invalid to_step={target}. Valid checkpoint range: [0, {len(self.checkpoints) - 1}].",
+            }
+
+        rb_ms = restore_snapshot(self.task_env, self.checkpoints[target], force_explicit=self.use_explicit_fallback)
+        self.checkpoints = self.checkpoints[: target + 1]
+        self.clean_stack = self.clean_stack[:target]
+
+        # Rebuild env joint path buffers strictly from surviving clean_stack
+        self.task_env.left_joint_path = []
+        self.task_env.right_joint_path = []
+        for entry in self.clean_stack:
+            self.task_env.left_joint_path.extend(deepcopy(entry.cached_left_paths))
+            self.task_env.right_joint_path.extend(deepcopy(entry.cached_right_paths))
+        self.task_env.left_cnt = 0
+        self.task_env.right_cnt = 0
+        self.task_env.plan_success = True
+
+        state = self.get_scene_state(include_image=True)
+        return {
+            "ok": True,
+            "rolled_back_to": target,
+            "dropped_steps": prev_depth - target,
+            "rollback_ms": round(rb_ms, 3),
+            **state,
+        }
+
+    def get_clean_tool_trace(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "step_idx": e.step_idx,
+                "tool_name": e.tool_name,
+                "args": deepcopy(e.args),
+                "elapsed_sec": round(e.elapsed_sec, 3),
+            }
+            for e in self.clean_stack
+        ]

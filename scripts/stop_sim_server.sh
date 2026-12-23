@@ -42,8 +42,15 @@ while read -r P; do
   fi
 done < <(pgrep -u "$(id -u)" -f "src/etude/serving/sim_server.py" || true)
 
-# Deduplicate PIDs
-UNIQ_PIDS=($(printf "%s\n" "${PIDS_TO_STOP[@]:-}" | awk 'NF' | sort -u))
+# Revalidate the command and GPU before signaling a recorded or discovered PID.
+UNIQ_PIDS=()
+while read -r PID; do
+  [[ $PID =~ ^[0-9]+$ && -r /proc/$PID/cmdline && -r /proc/$PID/environ ]] || continue
+  if tr '\0' '\n' <"/proc/$PID/cmdline" 2>/dev/null | grep -Fx "${ETUDE_ROOT}/src/etude/serving/sim_server.py" >/dev/null &&
+     tr '\0' '\n' <"/proc/$PID/environ" 2>/dev/null | grep -Ex 'CUDA_VISIBLE_DEVICES=[01]' >/dev/null; then
+    UNIQ_PIDS+=("$PID")
+  fi
+done < <(printf "%s\n" "${PIDS_TO_STOP[@]:-}" | awk 'NF' | sort -u)
 
 if [ "${#UNIQ_PIDS[@]}" -eq 0 ]; then
   echo "[stop_sim_server] No running sim_server workers found."

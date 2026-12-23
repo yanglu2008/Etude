@@ -16,6 +16,7 @@ MAX_WORKERS="${MAX_WORKERS:-5}"
 WORKER_VRAM_MIB="${WORKER_VRAM_MIB:-5160}"
 RESERVE_MIB="${RESERVE_MIB:-3072}"
 TASK_CONFIG="${TASK_CONFIG:-demo_clean}"
+RUA_PKG="${RUA_PKG:-etude.rua_repair.causal_prevention}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -33,13 +34,20 @@ while [[ $# -gt 0 ]]; do
       RESERVE_MIB="$2"; shift 2 ;;
     --task-config)
       TASK_CONFIG="$2"; shift 2 ;;
+    --rua-pkg)
+      RUA_PKG="$2"; shift 2 ;;
     *)
       echo "[start_sim_server] Unknown argument: $1" >&2
       exit 1 ;;
   esac
 done
 
-mkdir -p "${ETUDE_ROOT}/outputs/sim_logs"
+SIM_LOG_DIR="${ETUDE_SIM_LOG_DIR:-${ETUDE_ROOT}/outputs/sim_logs}"
+if [[ ! $GPUS =~ ^([01])(,[01])?$ || $GPUS == 0,0 || $GPUS == 1,1 ]]; then
+  printf 'Etude SimServer accepts only GPU 0 and/or GPU 1.\n' >&2
+  exit 2
+fi
+mkdir -p "$SIM_LOG_DIR"
 WORKERS_JSON="${ETUDE_ROOT}/outputs/sim_workers.json"
 
 # 1. Gracefully stop ONLY old sim_server workers (NEVER touch vla_server.py!)
@@ -60,7 +68,8 @@ base_port = int(sys.argv[5])
 
 # Safety guardrail: enforce GPU 0,1 only on amax unless explicitly changed
 out = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=index,memory.total,memory.used,memory.free", "--format=csv,noheader,nounits"],
+    ["nvidia-smi", "-i", ",".join(map(str, gpus)), "--query-gpu=index,memory.total,memory.used,memory.free",
+     "--format=csv,noheader,nounits"],
     text=True,
 )
 gpu_info = {}
@@ -127,14 +136,15 @@ GPU_IDS=()
 LOGS=()
 
 while IFS=$'\t' read -r GID PORT; do
-  LOG_FILE="${ETUDE_ROOT}/outputs/sim_logs/sim_server_gpu${GID}_port${PORT}.log"
-  echo "[start_sim_server] Launching worker on GPU ${GID} (${HOST}:${PORT}), log=${LOG_FILE}..."
+  LOG_FILE="${SIM_LOG_DIR}/sim_server_gpu${GID}_port${PORT}.log"
+  echo "[start_sim_server] Launching worker on GPU ${GID} (${HOST}:${PORT}, rua_pkg=${RUA_PKG}), log=${LOG_FILE}..."
   nohup env CUDA_VISIBLE_DEVICES="${GID}" PYTHONPATH="${ETUDE_ROOT}/src" "${PYTHON_BIN}" \
     "${ETUDE_ROOT}/src/etude/serving/sim_server.py" \
     --etude-root "${ETUDE_ROOT}" \
     --host "${HOST}" \
     --port "${PORT}" \
     --task-config "${TASK_CONFIG}" \
+    --rua-pkg "${RUA_PKG}" \
     > "${LOG_FILE}" 2>&1 < /dev/null &
   PID=$!
   PIDS+=("${PID}")
@@ -199,12 +209,13 @@ pids = [int(x) for x in sys.argv[4].split()]
 ports = [int(x) for x in sys.argv[5].split()]
 gpu_ids = [int(x) for x in sys.argv[6].split()]
 logs = sys.argv[7].split()
+visible = ",".join(map(str, sorted(set(gpu_ids))))
 
 # Query post-launch per-PID OS VRAM from nvidia-smi
 pid_vram = {}
 try:
     nv = subprocess.check_output(
-        ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+        ["nvidia-smi", "-i", visible, "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
         text=True,
     )
     for line in nv.strip().splitlines():
@@ -233,7 +244,8 @@ for pid, port, gid, log in zip(pids, ports, gpu_ids, logs):
 post_gpu = {}
 try:
     nvg = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,memory.total,memory.used,memory.free", "--format=csv,noheader,nounits"],
+        ["nvidia-smi", "-i", visible, "--query-gpu=index,memory.total,memory.used,memory.free",
+         "--format=csv,noheader,nounits"],
         text=True,
     )
     for line in nvg.strip().splitlines():
@@ -250,6 +262,7 @@ except Exception:
 manifest = {
     "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "host": host,
+    "rua_pkg": workers[0]["health"].get("rua_pkg") if workers else None,
     "max_workers_requested": plan["max_workers"],
     "actual_n": len(workers),
     "worker_vram_mib_budget": plan["worker_vram_mib"],
@@ -259,7 +272,7 @@ manifest = {
     "workers": workers,
 }
 out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-print(f"[start_sim_server] Wrote active pool manifest ({len(workers)} workers) -> {out_path}")
+print(f"[start_sim_server] Wrote active pool manifest ({len(workers)} workers, rua_pkg={manifest['rua_pkg']}) -> {out_path}")
 for w in workers:
-    print(f"  - GPU {w['gpu_id']} | port={w['port']} | PID={w['pid']} | os_vram={w['os_vram_mib']} MiB | status={w['health'].get('status')}")
+    print(f"  - GPU {w['gpu_id']} | port={w['port']} | PID={w['pid']} | os_vram={w['os_vram_mib']} MiB | rua_pkg={w['health'].get('rua_pkg')} | status={w['health'].get('status')}")
 PY

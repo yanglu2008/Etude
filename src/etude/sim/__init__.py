@@ -3,6 +3,7 @@
 from .robotwin_env import (
     RoboTwinContext,
     build_task_args,
+    capture_3cam_rgb,
     capture_head_rgb,
     create_task_env,
     generate_instruction,
@@ -13,6 +14,7 @@ from .robotwin_env import (
 __all__ = [
     "RoboTwinContext",
     "build_task_args",
+    "capture_3cam_rgb",
     "capture_head_rgb",
     "create_task_env",
     "generate_instruction",

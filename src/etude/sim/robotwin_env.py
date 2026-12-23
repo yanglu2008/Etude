@@ -141,6 +141,32 @@ def capture_head_rgb(task_env: Any) -> np.ndarray:
     return (rgba * 255).clip(0, 255).astype(np.uint8)[:, :, :3].copy()
 
 
+def capture_3cam_rgb(task_env: Any) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fast 3-camera RGB capture (head, left_wrist, right_wrist), pixel-identical to get_obs()."""
+    task_env._update_render()
+    cams = task_env.cameras
+    head_cam = None
+    for cam, name in zip(cams.static_camera_list, cams.static_camera_name):
+        if name == "head_camera":
+            head_cam = cam
+            break
+    if head_cam is None or not getattr(cams, "collect_wrist_camera", False):
+        obs = task_env.get_obs()
+        cam_obs = obs["observation"]
+        return (
+            np.asarray(cam_obs["head_camera"]["rgb"], dtype=np.uint8).copy(),
+            np.asarray(cam_obs["left_camera"]["rgb"], dtype=np.uint8).copy(),
+            np.asarray(cam_obs["right_camera"]["rgb"], dtype=np.uint8).copy(),
+        )
+    head_cam.take_picture()
+    cams.left_camera.take_picture()
+    cams.right_camera.take_picture()
+    head = (head_cam.get_picture("Color") * 255).clip(0, 255).astype(np.uint8)[:, :, :3].copy()
+    left = (cams.left_camera.get_picture("Color") * 255).clip(0, 255).astype(np.uint8)[:, :, :3].copy()
+    right = (cams.right_camera.get_picture("Color") * 255).clip(0, 255).astype(np.uint8)[:, :, :3].copy()
+    return head, left, right
+
+
 def snapshot_env_state(
     task_env: Any, objects: Optional[Dict[str, DiscoveredObject]] = None
 ) -> Dict[str, Any]:
